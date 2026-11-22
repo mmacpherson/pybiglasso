@@ -103,7 +103,7 @@ impl Trace for NoTrace {}
 
 /// A rounded operation.
 #[inline(always)]
-fn rn<T: Trace>(t: &mut T, name: &'static str, op: Op, a: f64, b: f64) -> f64 {
+pub(super) fn rn<T: Trace>(t: &mut T, name: &'static str, op: Op, a: f64, b: f64) -> f64 {
     let raw = op.apply(a, b);
     t.op(name, op.name(), &[a, b], raw, None, Some(raw));
     raw
@@ -125,7 +125,7 @@ fn wide<T: Trace>(t: &mut T, name: &'static str, op: Op, a: f64, b: f64, dir: Di
 }
 
 #[inline(always)]
-fn sqrt<T: Trace>(t: &mut T, name: &'static str, a: f64) -> f64 {
+pub(super) fn sqrt<T: Trace>(t: &mut T, name: &'static str, a: f64) -> f64 {
     let raw = a.sqrt();
     t.op(name, "sqrt", &[a], raw, None, Some(raw));
     raw
@@ -246,16 +246,24 @@ impl Accumulators {
     /// Adds e = fl(x - p), computed by the caller.
     #[inline(always)]
     pub(super) fn add<T: Trace>(&mut self, e: f64, t: &mut T) {
+        // each event right after its operation, in source order
         let f = e * e;
-        let (abs_before, squares_before) = (self.abs, self.squares);
-        self.e.add("sum2 e", e, t);
-        self.f.add("sum2 f", f, t);
-        self.abs += e.abs();
-        self.squares += f;
         if t.traced() {
             t.op("f", "mul", &[e, e], f, None, Some(f));
-            t.op("abs e", "abs", &[e], e.abs(), None, Some(e.abs()));
-            t.op("sum |e|", "add", &[abs_before, e.abs()], self.abs, None, Some(self.abs));
+        }
+        self.e.add("sum2 e", e, t);
+        self.f.add("sum2 f", f, t);
+        let (abs_before, squares_before) = (self.abs, self.squares);
+        let magnitude = e.abs();
+        if t.traced() {
+            t.op("abs e", "abs", &[e], magnitude, None, Some(magnitude));
+        }
+        self.abs += magnitude;
+        if t.traced() {
+            t.op("sum |e|", "add", &[abs_before, magnitude], self.abs, None, Some(self.abs));
+        }
+        self.squares += f;
+        if t.traced() {
             t.op("sum f", "add", &[squares_before, f], self.squares, None, Some(self.squares));
         }
     }
@@ -380,10 +388,12 @@ impl Moments {
             0.
         } else {
             let near = abs_lo.min(abs_hi);
+            t.op("near endpoint", "min", &[abs_lo, abs_hi], near, None, Some(near));
             wide(t, "sq_lo", Op::Mul, near, near, Dir::Down)?
         };
         t.note("sq_lo", sq_lo);
         let far = abs_lo.max(abs_hi);
+        t.op("far endpoint", "max", &[abs_lo, abs_hi], far, None, Some(far));
         let sq_hi = wide(t, "sq_hi", Op::Mul, far, far, Dir::Up)?;
         // step 4: the sum of rounded squares
         let u_g2 = wide(t, "rho: u + gamma2", Op::Add, U, g2, Dir::Up)?;

@@ -25,7 +25,7 @@ mod kernels;
 
 use binomial::*;
 pub(crate) use centering::{Centering, Controls, Route, Uncertified};
-use centering::{FirstPass, NoTrace, Trace};
+use centering::{FirstPass, NoTrace, Op, Trace, rn, sqrt};
 pub(crate) use columns::*;
 use kernels::*;
 
@@ -351,9 +351,8 @@ impl<D: Design> Fit<'_, D> {
                 t.op("today: total", "add", &[before, v], total, None, Some(total));
             }
         });
-        let first_center = total / nf;
         t.note("total", total);
-        t.note("center", first_center);
+        let first_center = rn(t, "center", Op::Div, total, nf);
         // Pass 2: today's sums about the first center, and with a supported
         // fit the added accumulators, from the same values in the same order
         let controls = controls.filter(|_| !nonfinite);
@@ -362,13 +361,19 @@ impl<D: Design> Fit<'_, D> {
             Some(_) => self.centered_sums::<_, _, true>(c, first_center, t),
             None => self.centered_sums::<_, _, false>(c, first_center, t),
         };
-        let first_scale = (first_sums.squares / nf).sqrt();
+        t.section("main");
+        let first_variance = rn(t, "squares / n", Op::Div, first_sums.squares, nf);
+        let first_scale = sqrt(t, "first scale", first_variance);
+        let first_residual_mean = rn(t, "first residual mean", Op::Div, first_sums.deviations, nf);
         // Main's sequence, verbatim
         let (mut center, mut sums, mut scale) = (first_center, first_sums, first_scale);
+        if t.traced() {
+            trace_correction(t, nonfinite, center, scale, first_residual_mean, self.params.r_compatible);
+        }
         // deviations: what the centered values leave over, which binary64
         // rounding of the center (or of its sum) leaves nonzero
         if !nonfinite
-            && let Some(corrected) = corrected_center(center, scale, sums.deviations / nf, self.params.r_compatible)
+            && let Some(corrected) = corrected_center(center, scale, first_residual_mean, self.params.r_compatible)
         {
             // Differs from R biglasso: R retains the raw-sum mean.
             // Default mode partially repairs a material residual mean;
@@ -377,20 +382,16 @@ impl<D: Design> Fit<'_, D> {
             // algebraically can cancel, and may not describe the actual
             // rounded differences about this new, one-float center.
             center = corrected;
-            sums = self.centered_sums::<_, _, false>(c, center, &mut NoTrace).0;
-            scale = (sums.squares / nf).sqrt();
+            t.section("main correction pass");
+            sums = self.centered_sums::<_, _, false>(c, center, t).0;
+            t.section("main");
+            let variance = rn(t, "squares / n", Op::Div, sums.squares, nf);
+            scale = sqrt(t, "corrected scale", variance);
         }
+        let center_error = rn(t, "residual mean", Op::Div, sums.deviations, nf);
         let main = Centering::plain(center, scale);
-        t.section("main");
-        for (name, v) in [
-            ("first scale", first_scale),
-            ("first residual mean", first_sums.deviations / nf),
-            ("center", center),
-            ("scale", scale),
-            ("residual mean", sums.deviations / nf),
-        ] {
-            t.note(name, v);
-        }
+        t.note("main center", center);
+        t.note("main scale", scale);
         let usable = center.is_finite() && scale.is_finite();
         let selected = match controls {
             _ if usable && scale <= SCALE_MIN => {
@@ -400,7 +401,7 @@ impl<D: Design> Fit<'_, D> {
                 let first = FirstPass {
                     center: first_center,
                     scale: first_scale,
-                    residual_mean: first_sums.deviations / nf,
+                    residual_mean: first_residual_mean,
                     moments: added.moments(self.n_fit, t),
                 };
                 self.select(c, &first, main, controls, t)
@@ -408,24 +409,32 @@ impl<D: Design> Fit<'_, D> {
             _ => centering::Selected { route: Route::Unchecked, centering: main, uncertified: None },
         };
         let k = selected.centering;
+        t.section("left out");
         let (mut out_lo, mut out_hi, mut out_finite) = (f64::INFINITY, f64::NEG_INFINITY, true);
         let mut hint = 0;
         for i in (0..c.n()).filter(|&i| !self.fits(i)) {
             let v = c.at_seq(i, &mut hint);
             out_finite &= v.is_finite();
             (out_lo, out_hi) = (out_lo.min(v), out_hi.max(v));
+            if t.traced() {
+                t.note("left-out x", v);
+            }
         }
         // columns too constant to use are never swept; h is monotone in x,
         // so the extremes bound every left-out row's difference
         let out_deviation = if out_lo > out_hi { 0.0 } else { k.h(out_lo).abs().max(k.h(out_hi).abs()) };
+        let left_out_safe = k.scale <= SCALE_MIN || (out_finite && out_deviation <= LEFT_OUT_Z_MAX * k.scale);
+        if t.traced() {
+            trace_left_out(t, &k, (out_lo, out_hi, out_finite), out_deviation, left_out_safe);
+        }
         ColumnStandardization {
             main,
             centering: k,
             route: selected.route,
             uncertified: selected.uncertified,
             nonfinite,
-            left_out_safe: k.scale <= SCALE_MIN || (out_finite && out_deviation <= LEFT_OUT_Z_MAX * k.scale),
-            center_error: sums.deviations / nf,
+            left_out_safe,
+            center_error,
         }
     }
 
@@ -445,20 +454,14 @@ impl<D: Design> Fit<'_, D> {
             let d = v - center;
             sums.squares += d.powi(2);
             sums.deviations += d;
+            if t.traced() {
+                let (square, squares, deviations) = (d.powi(2), sums.squares, sums.deviations);
+                t.op("e", "sub", &[v, center], d, None, Some(d));
+                t.op("today: e^2", "mul", &[d, d], square, None, Some(square));
+                t.op("today: squares", "add", &[before.squares, square], squares, None, Some(squares));
+                t.op("today: deviations", "add", &[before.deviations, d], deviations, None, Some(deviations));
+            }
             if CERTIFY {
-                if t.traced() {
-                    t.op("e", "sub", &[v, center], d, None, Some(d));
-                    t.op("today: e^2", "mul", &[d, d], d.powi(2), None, Some(d.powi(2)));
-                    t.op("today: squares", "add", &[before.squares, d.powi(2)], sums.squares, None, Some(sums.squares));
-                    t.op(
-                        "today: deviations",
-                        "add",
-                        &[before.deviations, d],
-                        sums.deviations,
-                        None,
-                        Some(sums.deviations),
-                    );
-                }
                 added.add(d, t);
             }
         });
@@ -519,6 +522,45 @@ impl<D: Design> Fit<'_, D> {
         }
         self.run_binomial(standardization)
     }
+}
+
+/// Traces #111's decision by evaluating corrected_center's expressions
+/// beside it (the trace only; the fit calls corrected_center).
+fn trace_correction<T: Trace>(t: &mut T, nonfinite: bool, mean: f64, scale: f64, residual_mean: f64, compatible: bool) {
+    t.section("#111");
+    let flag = |b: bool| f64::from(u8::from(b));
+    t.note("nonfinite", flag(nonfinite));
+    t.note("compatible", flag(compatible));
+    let ratio = rn(t, "residual mean / scale", Op::Div, residual_mean, scale);
+    let size = ratio.abs();
+    t.op("|residual mean / scale|", "abs", &[ratio], size, None, Some(size));
+    let material = material_center_error(mean, scale, residual_mean);
+    t.note("P111", flag(material));
+    let corrected = rn(t, "corrected center", Op::Add, mean, residual_mean);
+    let changed = !nonfinite && !compatible && material && corrected.is_finite() && corrected != mean;
+    t.note("center changed", flag(changed));
+}
+
+/// Traces the left-out rows' safety check with the same expressions:
+/// `out` is (lowest, highest, all finite) over the rows a mask leaves out.
+fn trace_left_out<T: Trace>(t: &mut T, k: &Centering, out: (f64, f64, bool), deviation: f64, safe: bool) {
+    let (lo, hi, finite) = out;
+    let flag = |b: bool| f64::from(u8::from(b));
+    t.note("out_lo", lo);
+    t.note("out_hi", hi);
+    t.note("out_finite", flag(finite));
+    t.note("any left out", flag(lo <= hi));
+    if lo <= hi {
+        for (name, x) in [("h(out_lo)", lo), ("h(out_hi)", hi)] {
+            let e = rn(t, name, Op::Sub, x, k.center);
+            if k.anchored {
+                rn(t, name, Op::Sub, e, k.offset);
+            }
+        }
+    }
+    t.note("out_deviation", deviation);
+    rn(t, "LEFT_OUT_Z_MAX scale", Op::Mul, LEFT_OUT_Z_MAX, k.scale);
+    t.note("left-out safe", flag(safe));
 }
 
 /// numpy.linspace(start, stop, num), element for element.
