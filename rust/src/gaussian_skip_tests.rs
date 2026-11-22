@@ -62,6 +62,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
         .flat_map(|e| match *e {
             Event::ImpreciseCenter(j) => [4, j as u64],
             Event::Uncertified(j, why) => [5 + why as u64, j as u64],
+            Event::UncertifiedAnchor(j, _) => [8, j as u64],
             Event::PrefitSaturated => [0, 0],
             Event::Dfmax(i) => [1, i as u64],
             Event::Saturated(i) => [2, i as u64],

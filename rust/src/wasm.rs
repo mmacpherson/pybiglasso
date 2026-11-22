@@ -279,6 +279,11 @@ impl Dataset {
                             "its spread is too close to the minimum usable scale to standardize with certified centering",
                     }
                 ),
+                Event::UncertifiedAnchor(j, w) => format!(
+                    "Feature {} is centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+                    j + 1,
+                    inconclusive_reason(w)
+                ),
                 Event::PrefitSaturated => "The unpenalized columns saturated the model before the path.".into(),
                 Event::Dfmax(i) => format!("Feature limit reached at lambda {}; the path stopped early.", i + 1),
                 Event::Saturated(i) => format!("Model saturated at lambda {}; the path stopped early.", i + 1),
@@ -373,4 +378,30 @@ impl Dataset {
         };
         serde_wasm_bindgen::to_value(&result).map_err(|e| e.to_string())
     }
+}
+
+/// Which of an uncertified anchored column's checks failed, in words.
+fn inconclusive_reason(w: &Inconclusive) -> String {
+    let mut reasons = vec![];
+    if !w.mean_certified {
+        reasons.push(if w.mean_bound.is_nan() {
+            "its standardized mean couldn't be bounded".to_string()
+        } else {
+            format!("its standardized mean is bounded only by {:.3e}", w.mean_bound)
+        });
+    }
+    if !w.variance_certified {
+        reasons.push(if w.variance.0.is_nan() {
+            "its variance couldn't be enclosed".to_string()
+        } else {
+            format!(
+                "its scale isn't certified against its variance interval [{:.6e}, {:.6e}]",
+                w.variance.0, w.variance.1
+            )
+        });
+    }
+    if reasons.is_empty() {
+        reasons.push("a test forced the check to fail".to_string());
+    }
+    reasons.join(", and ")
 }

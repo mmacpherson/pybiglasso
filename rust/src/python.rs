@@ -46,11 +46,28 @@ fn to_dict<'py>(py: Python<'py>, path: Path) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("deviance", path.deviance.into_pyarray(py))?;
     d.set_item("n_reject", path.n_reject.into_pyarray(py))?;
     let events = PyList::empty(py);
+    // what each uncertified anchored column's checks showed:
+    // (column, mean bound, variance low, variance high, mean ok, variance ok)
+    let inconclusive = PyList::empty(py);
+    for e in &path.events {
+        if let Event::UncertifiedAnchor(j, w) = e {
+            inconclusive.append((
+                *j as i64,
+                w.mean_bound,
+                w.variance.0,
+                w.variance.1,
+                w.mean_certified,
+                w.variance_certified,
+            ))?;
+        }
+    }
+    d.set_item("inconclusive", inconclusive)?;
     for e in path.events {
         let (kind, il): (&str, i64) = match e {
             Event::ImpreciseCenter(j) => ("imprecise_center", j as i64),
             Event::Uncertified(j, Uncertified::Sums) => ("uncertified_sums", j as i64),
             Event::Uncertified(j, Uncertified::Spread) => ("uncertified_spread", j as i64),
+            Event::UncertifiedAnchor(j, _) => ("uncertified_anchor", j as i64),
             Event::PrefitSaturated => ("prefit_saturated", -1),
             Event::Dfmax(il) => ("dfmax", il as i64),
             Event::Saturated(il) => ("saturated", il as i64),

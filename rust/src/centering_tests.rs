@@ -391,3 +391,44 @@ fn a_cheap_miss_keeps_the_audited_ordinary_route_and_bits() {
         }
     }
 }
+
+#[test]
+fn an_uncertified_anchor_reports_its_own_checks_not_an_imprecise_center() {
+    // [a, -a], a = 0x1.6a09e667f3bccp+511: the center and the offset are
+    // exactly 0 and the standardized values cancel exactly, so the mean is
+    // certified; but a^2 is near the top of binary64, so the variance
+    // interval overflows and is unavailable. The column stays anchored,
+    // warned for that, and not as an imprecise center.
+    let a = hex(0x6a09e667f3bcc, 511);
+    let values = [a, -a];
+    let x = Array2::from_shape_vec((2, 1).f(), values.to_vec()).unwrap();
+    let design = ContigX::<_, true> { x: x.view() };
+    let pf = [1.0];
+    let params = Params {
+        family: Family::Gaussian,
+        alpha: 1.0,
+        lambdas: Some(&[2.0]),
+        nlambda: 1,
+        eps: 1e-7,
+        lambda_min: 0.01,
+        lambda_log_scale: true,
+        penalty_factor: &pf,
+        dfmax: 1,
+        max_iter: 100,
+        stop_on_saturation: false,
+        r_compatible: false,
+        ybar: 0.5,
+        null_deviance: 0.5,
+        on_lambda: None,
+    };
+    let y = [0.0, 1.0];
+    let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: 2 };
+    let s = fit.center_scale().unwrap();
+    assert_eq!(s.route, [Route::AnchoredWarned]);
+    assert_eq!((s.center[0], s.offset[0]), (0.0, 0.0));
+    assert!(s.imprecise.is_empty() && s.uncertified.is_empty());
+    let path = Path::new(s, vec![0], 1, 0.5);
+    let [Event::UncertifiedAnchor(0, w)] = path.events[..] else { panic!("one uncertified-anchor event") };
+    assert!(w.mean_certified && w.mean_bound <= TAU && !w.forced);
+    assert!(!w.variance_certified && w.variance.0.is_nan() && w.variance.1.is_nan());
+}

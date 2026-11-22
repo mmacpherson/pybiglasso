@@ -38,6 +38,7 @@ fn path(center: Vec<f64>, scale: Vec<f64>, col_map: Vec<usize>) -> Path {
         supported: false,
         imprecise: vec![],
         uncertified: vec![],
+        inconclusive: vec![],
     };
     Path::new(standardization, col_map, 1, 0.0)
 }

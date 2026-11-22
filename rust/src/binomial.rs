@@ -122,45 +122,50 @@ impl Sums<f64> {
 }
 
 /// One pass of the coordinate sweep over the rows: with SHIFT, move r and eta
-/// by the last coordinate's change, delta * (x - c) on column `prev`, or
-/// delta * ((x - c) - offset) where ANCHORED, and sum w r; then with MOMENTS,
-/// the next column's moments on the shifted r. Fused, each row sees the same
-/// arithmetic, in the same order, as the two passes.
+/// by the last coordinate's change on column `prev` and sum w r; then with
+/// MOMENTS, the next column's moments on the shifted r. Fused, each row sees
+/// the same arithmetic, in the same order, as the two passes. The change is
+/// delta * (x - c), delta being the coefficient's change divided by the
+/// scale; where ANCHORED it is delta * (((x - c) - offset) / scale), delta
+/// the undivided change: the coefficient's change times the standardized
+/// value the scores and curvature use.
 struct Pass<'a, C, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool = false> {
     prev: &'a C,
     delta: f64,
     c: f64,
     offset: f64,
+    /// The anchored column's scale (1 elsewhere, and unused)
+    scale: f64,
     next: &'a C,
 }
 
 impl<'a, C> Pass<'a, C, true, false> {
     fn shift(prev: &'a C, delta: f64, c: f64) -> Self {
-        Pass { prev, delta, c, offset: 0.0, next: prev }
+        Pass { prev, delta, c, offset: 0.0, scale: 1.0, next: prev }
     }
 }
 impl<'a, C> Pass<'a, C, true, false, true> {
-    fn shift_anchored(prev: &'a C, delta: f64, c: f64, offset: f64) -> Self {
-        Pass { prev, delta, c, offset, next: prev }
+    fn shift_anchored(prev: &'a C, shift: f64, k: &Centering) -> Self {
+        Pass { prev, delta: shift, c: k.center, offset: k.offset, scale: k.scale, next: prev }
     }
 }
 impl<'a, C> Pass<'a, C, false, true> {
     fn moments(next: &'a C) -> Self {
-        Pass { prev: next, delta: 0.0, c: 0.0, offset: 0.0, next }
+        Pass { prev: next, delta: 0.0, c: 0.0, offset: 0.0, scale: 1.0, next }
     }
 }
 impl<'a, C> Pass<'a, C, true, true> {
     fn shift_then_moments(prev: &'a C, delta: f64, c: f64, next: &'a C) -> Self {
-        Pass { prev, delta, c, offset: 0.0, next }
+        Pass { prev, delta, c, offset: 0.0, scale: 1.0, next }
     }
 }
 
 impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> Pass<'_, C, SHIFT, MOMENTS, ANCHORED> {
     /// One row, or one register of rows.
     #[inline(always)]
-    fn row<T: Num>((delta, c, o): (T, T, T), (xp, xn): (T, T), r: &mut T, eta: &mut T, w: T, acc: &mut Sums<T>) {
+    fn row<T: Num>((delta, c, o, s): (T, T, T, T), (xp, xn): (T, T), r: &mut T, eta: &mut T, w: T, acc: &mut Sums<T>) {
         if SHIFT {
-            let d = if ANCHORED { delta * ((xp - c) - o) } else { delta * (xp - c) };
+            let d = if ANCHORED { delta * (((xp - c) - o) / s) } else { delta * (xp - c) };
             *r -= d;
             *eta += d;
             acc.wr += w * *r;
@@ -189,7 +194,12 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> Pass<
         let (ev, _) = S::as_mut_simd_f64s(eb);
         let (wv, _) = S::as_simd_f64s(&w[..body]);
         let v = |x| V(simd, x);
-        let k = (v(simd.splat_f64s(self.delta)), v(simd.splat_f64s(self.c)), v(simd.splat_f64s(self.offset)));
+        let k = (
+            v(simd.splat_f64s(self.delta)),
+            v(simd.splat_f64s(self.c)),
+            v(simd.splat_f64s(self.offset)),
+            v(simd.splat_f64s(self.scale)),
+        );
         let zero = Block([0.0; LANES]);
         let mut acc = [Sums::zero(v(simd.splat_f64s(0.0))); LANES];
         let mut start = 0;
@@ -222,7 +232,7 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> Pass<
             let i = body + i;
             let xp = if SHIFT { prev.at(i) } else { 0.0 };
             let xn = if MOMENTS { next.at(i) } else { 0.0 };
-            Self::row((self.delta, self.c, self.offset), (xp, xn), r, eta, w[i], &mut tail);
+            Self::row((self.delta, self.c, self.offset, self.scale), (xp, xn), r, eta, w[i], &mut tail);
         }
         Sums {
             wr: fold(acc.map(|a| a.wr)) + tail.wr,
@@ -284,7 +294,8 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> WithS
 }
 
 /// A coordinate's change, waiting to be applied to r and eta: delta is the
-/// change in beta divided by the column's scale.
+/// change in beta, divided by the column's scale unless it is anchored (see
+/// Pass).
 #[derive(Clone, Copy)]
 struct Pending {
     jj: usize,
@@ -469,7 +480,9 @@ impl<D: Design> Fit<'_, D> {
                 max_update = max_update.max(v * (shift * shift));
                 // Differs from R biglasso, which updates by (shift * (x - c)) / scale:
                 // one division per coordinate, not per row, so the row pass vectorizes.
-                pending = Some(Pending { jj, delta: shift / sc, k });
+                // An anchored column moves by shift * z, as its scores and
+                // curvature see it; an ordinary one by (shift / scale) * (x - c).
+                pending = Some(Pending { jj, delta: if k.anchored { shift } else { shift / sc }, k });
             }
             st.beta[j] = new_beta;
         }
@@ -485,7 +498,7 @@ impl<D: Design> Fit<'_, D> {
         let n = self.x.nrow();
         let col = self.x.col(jj);
         if k.anchored {
-            Pass::shift_anchored(&col, delta, k.center, k.offset).sweep(n, &mut st.r, &mut st.eta, &st.w).wr
+            Pass::shift_anchored(&col, delta, &k).sweep(n, &mut st.r, &mut st.eta, &st.w).wr
         } else {
             Pass::shift(&col, delta, k.center).sweep(n, &mut st.r, &mut st.eta, &st.w).wr
         }

@@ -265,3 +265,21 @@ test("certified centering: anchored columns, and Legacy warnings with their reas
     } finally { d.free(); }
   }
 });
+
+test("an uncertified anchor warns for itself, not as an imprecise center", () => {
+  // [a, -a], a = 0x1.6a09e667f3bccp+511: centered exactly at 0, but the
+  // variance interval overflows, so the column stays anchored and warned.
+  const a = 0x16a09e667f3bcc * 2 ** (511 - 52);
+  for (const family of ["gaussian", "binomial"]) {
+    const d = new Dataset(2, 1);
+    try {
+      d.write_column(0, 0, Float64Array.from([a, -a]));
+      d.write_response(0, Float64Array.from([0, 1]));
+      const fit = d.fit({ family, alpha: 1, lambdas: [2] });
+      assert.deepEqual([fit.center[0], fit.center_offset[0], fit.anchored[0]], [0, 0, true]);
+      assert.deepEqual(fit.warnings.filter((w) => w.startsWith("Feature 1")), [
+        "Feature 1 is centered about an anchor without a certificate: its variance couldn't be enclosed. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+      ]);
+    } finally { d.free(); }
+  }
+});

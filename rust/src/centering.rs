@@ -174,6 +174,22 @@ pub(crate) enum Route {
     Unchecked = 7,
 }
 
+/// What the final anchored candidate showed when it couldn't be certified:
+/// its column keeps that standardization, warned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Inconclusive {
+    /// Lemma D's bound on the standardized mean; NaN where unavailable
+    pub(crate) mean_bound: f64,
+    /// Lemma C's variance interval; NaNs where unavailable
+    pub(crate) variance: (f64, f64),
+    /// The mean bound is within the target
+    pub(crate) mean_certified: bool,
+    /// The scale is certified against the interval
+    pub(crate) variance_certified: bool,
+    /// A native test forced the failure
+    pub(crate) forced: bool,
+}
+
 /// Why a used column takes the Legacy route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Uncertified {
@@ -588,8 +604,9 @@ fn certified<T: Trace>(sigma: f64, interval: Option<(f64, f64)>, tau: f64, t: &m
 
 /// The row counts for which Ordinary is first tested from today's naive
 /// sums (the cheaper-Ordinary ruling of the proof review): from 2 rows to
-/// 180,143,968, inclusive, an attainable range. Above it the cheap variance
-/// test can't pass (it fails for every n >= 180,143,977), so pass 2 gathers
+/// 180,143,968, inclusive, the chosen dispatch cutoff and an attainable
+/// range. The cheap variance test provably fails for every n >= 180,143,977
+/// (the counts in between aren't classified); above the cutoff pass 2 gathers
 /// the compensated sums at once.
 pub(crate) const CHEAP_ROWS: std::ops::RangeInclusive<usize> = 2..=180_143_968;
 
@@ -651,6 +668,8 @@ pub(super) struct Selected {
     pub(super) uncertified: Option<Uncertified>,
     /// Certified Ordinary by the cheap first test
     pub(super) cheap: bool,
+    /// The final anchored candidate's checks, when it is warned
+    pub(super) inconclusive: Option<Inconclusive>,
 }
 
 impl<D: Design> Fit<'_, D> {
@@ -728,7 +747,13 @@ impl<D: Design> Fit<'_, D> {
             t.note("bound <= tau", f64::from(u8::from(ok)));
             ok
         };
-        let legacy = |why| Selected { route: Route::Legacy, centering: main, uncertified: Some(why), cheap: false };
+        let legacy = |why| Selected {
+            route: Route::Legacy,
+            centering: main,
+            uncertified: Some(why),
+            cheap: false,
+            inconclusive: None,
+        };
         let p111 = material_center_error(first.center, first.scale, first.residual_mean);
         let reread;
         let (m, cheap_missed) = match &first.stage {
@@ -744,7 +769,13 @@ impl<D: Design> Fit<'_, D> {
                     let (bound, interval) = naive.bounds(first.scale, t);
                     t.section("cheap ordinary");
                     if within(bound, t) && certified(first.scale, interval, tau, t) {
-                        return Selected { route: Route::Ordinary, centering: main, uncertified: None, cheap: true };
+                        return Selected {
+                            route: Route::Ordinary,
+                            centering: main,
+                            uncertified: None,
+                            cheap: true,
+                            inconclusive: None,
+                        };
                     }
                 }
                 t.section("reread");
@@ -771,7 +802,13 @@ impl<D: Design> Fit<'_, D> {
                 t.note("cheap miss, audited Ordinary", f64::from(u8::from(ordinary)));
             }
             if ordinary {
-                return Selected { route: Route::Ordinary, centering: main, uncertified: None, cheap: false };
+                return Selected {
+                    route: Route::Ordinary,
+                    centering: main,
+                    uncertified: None,
+                    cheap: false,
+                    inconclusive: None,
+                };
             }
             t.section("rescaled");
             let mean2 = rn(t, "res2 / n", Op::Div, m.res2, m.nf());
@@ -782,7 +819,13 @@ impl<D: Design> Fit<'_, D> {
             let bound = m.mean_bound(rescaled, t);
             if !fail.rescaled && within(bound, t) && certified(rescaled, interval, tau, t) {
                 let centering = Centering::plain(first.center, rescaled);
-                return Selected { route: Route::Rescaled, centering, uncertified: None, cheap: false };
+                return Selected {
+                    route: Route::Rescaled,
+                    centering,
+                    uncertified: None,
+                    cheap: false,
+                    inconclusive: None,
+                };
             }
         }
         // res is a valid Sum2 result here (Lemma 0'), so the anchor is too
@@ -802,14 +845,31 @@ impl<D: Design> Fit<'_, D> {
                 return legacy(Uncertified::Spread);
             }
             let centering = Centering { center: anchor, offset: d, scale: s, anchored: true };
+            // both checks are evaluated, so a warned candidate can report them
             let bound = pass.anchored_mean_bound(d, s, t);
-            if !failed && within(bound, t) && certified(s, pass.variance(t), tau, t) {
-                return Selected { route, centering, uncertified: None, cheap: false };
+            let mean_certified = within(bound, t);
+            let interval = pass.variance(t);
+            let variance_certified = certified(s, interval, tau, t);
+            if !failed && mean_certified && variance_certified {
+                return Selected { route, centering, uncertified: None, cheap: false, inconclusive: None };
             }
             if route == Route::Reanchored {
                 // the weakened contract: a usable, finite, uncertified
-                // representation, warned
-                return Selected { route: Route::AnchoredWarned, centering, uncertified: None, cheap: false };
+                // representation, warned with what was and wasn't shown
+                let inconclusive = Inconclusive {
+                    mean_bound: bound.unwrap_or(f64::NAN),
+                    variance: interval.unwrap_or((f64::NAN, f64::NAN)),
+                    mean_certified,
+                    variance_certified,
+                    forced: failed,
+                };
+                return Selected {
+                    route: Route::AnchoredWarned,
+                    centering,
+                    uncertified: None,
+                    cheap: false,
+                    inconclusive: Some(inconclusive),
+                };
             }
             t.section("anchor");
             anchor = rn(t, "a2", Op::Add, anchor, d);

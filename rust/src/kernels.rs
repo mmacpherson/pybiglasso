@@ -98,7 +98,12 @@ macro_rules! v_op {
         }
     )*};
 }
-v_op!(Add add AddAssign add_assign add_f64s, Sub sub SubAssign sub_assign sub_f64s, Mul mul MulAssign mul_assign mul_f64s);
+v_op!(
+    Add add AddAssign add_assign add_f64s,
+    Sub sub SubAssign sub_assign sub_f64s,
+    Mul mul MulAssign mul_assign mul_f64s,
+    Div div DivAssign div_assign div_f64s
+);
 
 /// One row (f64) or a register of rows (V): the kernels' arithmetic on a
 /// row is written once, for both.
@@ -107,6 +112,7 @@ pub(super) trait Num:
     + std::ops::Add<Output = Self>
     + std::ops::Sub<Output = Self>
     + std::ops::Mul<Output = Self>
+    + std::ops::Div<Output = Self>
     + std::ops::AddAssign
     + std::ops::SubAssign
 {

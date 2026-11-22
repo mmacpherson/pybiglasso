@@ -768,26 +768,38 @@ fn sweep_reads_ahead_exactly_the_columns_of_a_row_split_pass() {
 
 #[test]
 fn anchored_kernels_compute_their_expression_at_every_width_and_thread_count() {
-    // An anchored column standardizes as ((x - a) - d) / s. Each kernel is
-    // held to that expression, evaluated here row by row in row order:
-    // the binomial shift (delta * ((x - a) - d)) and moments, and the
-    // Gaussian score, residual update and initial scores.
+    // An anchored column standardizes as z = ((x - a) - d) / s, and each
+    // kernel is held to that expression, evaluated here row by row in row
+    // order: the binomial shift moves r and eta by shift * z (not by
+    // (shift / s) * ((x - a) - d)), and the moments, Gaussian score and
+    // initial scores use z.
+    //
+    // The proof review's witness: x cycles 2^53, 2^53, 2^53 + 2, anchored at
+    // 2^53 with d = RN(2/3) and s = sqrt(RN(RN(4/3) - RN(d^2))). For a low
+    // row and shift 0.7 the change is -0x1.fadaa8f7eed50p-2, where the
+    // divided shift would give -0x1.fadaa8f7eed51p-2.
     let n = PAR_ROWS + 3 * LANES + 5;
-    let x: Vec<f64> = values(n, 21).iter().map(|v| 1e8 + v).collect();
-    let (a, d, s) = (1e8 + 0.25, -3e-9, 0.75);
-    let k = Centering { center: a, offset: d, scale: s, anchored: true };
-    let (r, eta, w) = (values(n, 22), values(n, 23), values(n, 24).iter().map(|v| v.abs() + 0.1).collect::<Vec<_>>());
+    let base = 2f64.powi(53);
+    let x: Vec<f64> = (0..n).map(|i| if i % 3 == 2 { base + 2.0 } else { base }).collect();
+    let d = 2.0 / 3.0;
+    let s = (4.0f64 / 3.0 - d * d).sqrt();
+    let k = Centering { center: base, offset: d, scale: s, anchored: true };
+    let shift = 0.7;
+    let witness = -f64::from_bits((1021u64 << 52) | 0xfadaa8f7eed50);
+    let low = shift * (((base - base) - d) / s);
+    assert_eq!(low.to_bits(), witness.to_bits());
+    assert_ne!(((shift / s) * ((base - base) - d)).to_bits(), witness.to_bits());
     let col = Contig::<_, true>(&x);
-    let delta = 0.375;
+    let (r, eta, w) = (values(n, 22), values(n, 23), values(n, 24).iter().map(|v| v.abs() + 0.1).collect::<Vec<_>>());
     let (mut r1, mut eta1) = (r.clone(), eta.clone());
     let mut terms = vec![0.0; n];
     for i in 0..n {
-        let change = delta * ((x[i] - a) - d);
+        let change = shift * (((x[i] - base) - d) / s);
         r1[i] -= change;
         eta1[i] += change;
         terms[i] = w[i] * r1[i];
     }
-    let pass = Pass::shift_anchored(&col, delta, a, d);
+    let pass = Pass::shift_anchored(&col, shift, &k);
     for (name, sums, r2, eta2) in every_way(&pass, &r, &eta, &w) {
         assert_eq!(sums.wr.to_bits(), ordered_sum(&terms).to_bits(), "{name}");
         assert_eq!((bits_of(&r2), bits_of(&eta2)), (bits_of(&r1), bits_of(&eta1)), "{name}");
@@ -795,7 +807,7 @@ fn anchored_kernels_compute_their_expression_at_every_width_and_thread_count() {
     // serial moments and score, in row order
     let (mut xwr, mut wxx, mut score) = (0.0, 0.0, 0.0);
     for i in 0..n {
-        let z = ((x[i] - a) - d) / s;
+        let z = ((x[i] - base) - d) / s;
         xwr += z * w[i] * r[i];
         wxx += w[i] * z * z;
         score += z * r[i];

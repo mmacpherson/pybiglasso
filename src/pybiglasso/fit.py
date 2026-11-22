@@ -397,6 +397,25 @@ def _validate_args(
     )
 
 
+def _inconclusive(bound, low, high, mean_ok, variance_ok):
+    """Which of an uncertified anchored column's checks failed, in words."""
+    reasons = []
+    if not mean_ok:
+        reasons.append(
+            "its standardized mean couldn't be bounded"
+            if math.isnan(bound)
+            else f"its standardized mean is bounded only by {bound:.3e}"
+        )
+    if not variance_ok:
+        reasons.append(
+            "its variance couldn't be enclosed"
+            if math.isnan(low)
+            else "its scale isn't certified against its variance interval "
+            f"[{low:.6e}, {high:.6e}]"
+        )
+    return ", and ".join(reasons) or "a test forced the check to fail"
+
+
 def _assemble_path(results, data, alpha, family, r_compatible):
     if imprecise := results.pop("imprecise_center", []):
         names = ", ".join(data.feature_names[index] for index in imprecise[:5])
@@ -414,6 +433,14 @@ def _assemble_path(results, data, alpha, family, r_compatible):
         "spread": "their spread is too close to the minimum usable scale to "
         "standardize with certified centering",
     }
+    for j, bound, low, high, mean_ok, variance_ok in results.pop("inconclusive", []):
+        warnings.warn(
+            f"Column {data.feature_names[j]} of X is centered about an anchor "
+            f"without a certificate: {_inconclusive(bound, low, high, mean_ok, variance_ok)}. "
+            "The fit uses that centering, which may not meet the 1e-8 accuracy "
+            "targets.",
+            stacklevel=3,
+        )
     for reason, columns in results.pop("uncertified", {}).items():
         if columns:
             names = ", ".join(data.feature_names[index] for index in columns[:5])
@@ -553,7 +580,7 @@ def _fit_path(X, y, row_indices, params, n_threads, on_lambda, family):
     }
     for kind, il in events:
         if kind == "imprecise_center" or kind.startswith("uncertified_"):
-            continue
+            continue  # column warnings, given with the fit's feature names
         where = f"λ[{il + 1}/{params.nlambda}]"
         message = {
             "prefit_saturated": "Model saturated by the unpenalized columns alone; no path fit.",

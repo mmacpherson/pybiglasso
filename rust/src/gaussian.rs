@@ -532,6 +532,23 @@ impl<D: Design> Fit<'_, D> {
                         st.il,
                         j
                     );
+                    // An anchored column is skipped only by exact same-epoch
+                    // reuse, whose stored score is the fresh one, bit for bit.
+                    if path.anchored[jj] {
+                        let anchor = &cache.anchors[j];
+                        assert_eq!(
+                            anchor.epoch, st.version,
+                            "cross-epoch skip of anchored column il={} j={}",
+                            st.il, j
+                        );
+                        assert_eq!(
+                            q.to_bits(),
+                            anchor.score.to_bits(),
+                            "same-epoch reuse mismatch il={} j={}",
+                            st.il,
+                            j
+                        );
+                    }
                     if let Some(next) = plan.next {
                         let cutoff = f64::from_bits(next.cutoff_bits);
                         assert_eq!(q.abs() > cutoff, next.decision, "shadow next SSR mismatch il={} j={}", st.il, j);

@@ -24,7 +24,7 @@ mod gaussian_bound;
 mod kernels;
 
 use binomial::*;
-pub(crate) use centering::{Centering, Controls, Route, Uncertified};
+pub(crate) use centering::{Centering, Controls, Inconclusive, Route, Uncertified};
 use centering::{FirstPass, NoTrace, Op, Trace, rn, sqrt};
 pub(crate) use columns::*;
 use kernels::*;
@@ -149,6 +149,8 @@ pub(crate) enum Event {
     ImpreciseCenter(usize),
     /// A column standardized as main does, without certified centering
     Uncertified(usize, Uncertified),
+    /// A column anchored without a certificate, and what its checks showed
+    UncertifiedAnchor(usize, Inconclusive),
     PrefitSaturated,
     Dfmax(usize),
     Saturated(usize),
@@ -199,6 +201,8 @@ pub(crate) struct Standardization {
     pub(crate) imprecise: Vec<usize>,
     /// The used columns standardized without certified centering, and why
     pub(crate) uncertified: Vec<(usize, Uncertified)>,
+    /// The columns anchored without a certificate, and what their checks showed
+    pub(crate) inconclusive: Vec<(usize, Inconclusive)>,
 }
 
 /// One column's part of a Standardization.
@@ -211,6 +215,7 @@ struct ColumnStandardization {
     route: Route,
     uncertified: Option<Uncertified>,
     cheap: bool,
+    inconclusive: Option<Inconclusive>,
     /// The rows being fit hold NaN or infinity
     nonfinite: bool,
     /// The rows a mask leaves out are safe to sweep
@@ -248,6 +253,7 @@ impl Path {
     pub(crate) fn new(s: Standardization, col_map: Vec<usize>, nl: usize, intercept: f64) -> Self {
         let mut events: Vec<Event> = s.imprecise.into_iter().map(Event::ImpreciseCenter).collect();
         events.extend(s.uncertified.into_iter().map(|(j, why)| Event::Uncertified(j, why)));
+        events.extend(s.inconclusive.into_iter().map(|(j, what)| Event::UncertifiedAnchor(j, what)));
         Path {
             center: s.center,
             offset: s.offset,
@@ -328,7 +334,6 @@ impl<D: Design> Fit<'_, D> {
                 Route::Unchecked | Route::Legacy => {
                     c.main.scale > SCALE_MIN && (c.center_error / c.main.scale).abs() > CENTER_ERROR_MAX
                 }
-                Route::AnchoredWarned => true,
                 _ => false,
             })
             .map(|(j, _)| j)
@@ -344,6 +349,7 @@ impl<D: Design> Fit<'_, D> {
             supported,
             imprecise,
             uncertified: (columns.iter().enumerate()).filter_map(|(j, c)| c.uncertified.map(|u| (j, u))).collect(),
+            inconclusive: (columns.iter().enumerate()).filter_map(|(j, c)| c.inconclusive.map(|u| (j, u))).collect(),
         })
     }
 
@@ -417,9 +423,13 @@ impl<D: Design> Fit<'_, D> {
         t.note("main scale", scale);
         let usable = center.is_finite() && scale.is_finite();
         let selected = match controls {
-            _ if usable && scale <= SCALE_MIN => {
-                centering::Selected { route: Route::Dropped, centering: main, uncertified: None, cheap: false }
-            }
+            _ if usable && scale <= SCALE_MIN => centering::Selected {
+                route: Route::Dropped,
+                centering: main,
+                uncertified: None,
+                cheap: false,
+                inconclusive: None,
+            },
             Some(controls) if usable => {
                 // a snapshot of pass 2's sums about the first center, taken
                 // before #111 can replace main's moments
@@ -433,7 +443,13 @@ impl<D: Design> Fit<'_, D> {
                     FirstPass { center: first_center, scale: first_scale, residual_mean: first_residual_mean, stage };
                 self.select(c, &first, main, controls, t)
             }
-            _ => centering::Selected { route: Route::Unchecked, centering: main, uncertified: None, cheap: false },
+            _ => centering::Selected {
+                route: Route::Unchecked,
+                centering: main,
+                uncertified: None,
+                cheap: false,
+                inconclusive: None,
+            },
         };
         let k = selected.centering;
         t.section("left out");
@@ -460,6 +476,7 @@ impl<D: Design> Fit<'_, D> {
             route: selected.route,
             uncertified: selected.uncertified,
             cheap: selected.cheap,
+            inconclusive: selected.inconclusive,
             nonfinite,
             left_out_safe,
             center_error,
