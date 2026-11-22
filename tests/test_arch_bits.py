@@ -23,7 +23,7 @@ def expected_cases():
         for dtype in ("float64", "int8", "arrow-mixed")
         for family in ("binomial", "gaussian")
         for alpha in (1.0, 0.5)
-    }
+    } | {f"anchored/family={family}" for family in ("binomial", "gaussian")}
 
 
 @pytest.fixture
@@ -53,14 +53,14 @@ def test_record_fits_fortran_int8_and_float64_in_both_families(
     arch_bits.record(output)
     snapshot = json.loads(output.read_text())
     assert set(snapshot["cases"]) == expected_cases()
-    assert len(calls) == 36
+    assert len(calls) == 38
     assert set(calls) == {
         (shape, dtype, family, alpha)
         for shape in ((2057, 17), (97, 129), (16391, 9))
         for dtype in ("float64", "int8", "arrow-mixed")
         for family in ("binomial", "gaussian")
         for alpha in (1.0, 0.5)
-    }
+    } | {((64, 3), "float64", family, 1.0) for family in ("binomial", "gaussian")}
     for key, case in snapshot["cases"].items():
         expected_dtype = "|i1" if "/dtype=int8/" in key else "<f8"
         assert case["inputs"]["X"]["dtype"] == expected_dtype

@@ -4,12 +4,19 @@ In default mode each used column of X is standardized so that its
 standardized values have mean within τ = 1e-8 of zero, and its scale's
 square lies within a factor 1 ± 2τ of the column's population variance.
 Both are certified by outward-rounded bounds computed alongside the
-column's moments. This page states the arithmetic model, the bounds the
+column's moments. The exceptions:
+- a column whose final anchored candidate can't be certified (warned);
+- a column whose certificate can't be formed at all (Legacy, warned);
+- a fit outside the floating-point model (unchecked).
+
+For these, the targets aren't promised. This page states the arithmetic model, the bounds the
 code evaluates (`rust/src/centering.rs`, which names each lemma below), and
 the order in which a column's standardizations are tried.
 
 Compatibility mode (`r_compatible=True`) never runs any of this. It keeps
-R biglasso's standardization.
+the first center and scale below: the column-sum mean, and the root mean
+square of the centered differences about it. R biglasso derives its scale
+from raw moments instead.
 
 ## Why
 
@@ -144,8 +151,10 @@ A column's standardization is chosen in this order:
 
 1. **Main's standardization, unchanged.** Pass 1 computes a serial sum and
    its mean c. Pass 2 computes the serial sums of e and e² about c. If the
-   measured standardized mean exceeds 10^-6, one corrected center replaces c
-   and a third pass recomputes the sums. The final center and scale decide
+   measured standardized mean exceeds 10^-6 (call this P111), one corrected
+   center replaces c and a third pass recomputes the sums. P111 can hold
+   even when the corrected center rounds back to c, and then no third pass
+   runs. The final center and scale decide
    whether a column is used (scale > 10^-6) and whether the fit is rejected
    (nonfinite values). The rest of the ladder never changes either decision.
    An unused column records these values.
@@ -161,8 +170,10 @@ A column's standardization is chosen in this order:
    - steps 3 and 5–7 and the acceptance test are unchanged.
 
    It passes when B ≤ τ and s is certified. The center and scale are main's,
-   bit for bit. Above 180,143,968 rows the variance test can't pass, so pass
-   2 gathers the compensated sums directly.
+   bit for bit. Above the chosen cutoff of 180,143,968 rows, pass 2 gathers
+   the compensated sums directly. The cheap variance test provably fails
+   for every n ≥ 180,143,977, and the eight counts in between aren't
+   classified.
 3. Otherwise, the column is **reread** about the same c, in the same row
    order, for Sum2(e) and Sum2(f). If no correction was applied:
    - **Ordinary** again, by Lemmas B and C at the same scale;
@@ -171,8 +182,10 @@ A column's standardization is chosen in this order:
 4. **Anchored.** A pass about a₁ = fl(c + fl(res / n)), certified by Lemmas
    D and E. If that fails, once more about a₂ = fl(a₁ + d).
 5. **Warned.** If the second anchor's scale is usable but uncertified, the
-   column stays anchored about it and the fit warns that the column couldn't
-   be centered precisely.
+   column stays anchored about it. The fit warns that the column is
+   centered about an anchor without a certificate, and says which check
+   failed: the mean bound, or the variance interval, with the bound or the
+   interval where one was formed.
 6. **Legacy.** If an added sum or an anchored pass is nonfinite, or a
    repaired scale is unusable (nonfinite, or at most 10^-6), the column
    keeps main's standardization from step 1. The fit warns that it is

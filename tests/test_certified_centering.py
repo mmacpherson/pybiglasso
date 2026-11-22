@@ -179,6 +179,30 @@ def test_eligibility_follows_mains_final_scale(column, family, routes):
     )
 
 
+# Fails at the frozen review commit, which reported this as an imprecise
+# center and advised subtracting the minimum.
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_an_uncertified_anchor_warns_for_itself(family, routes):
+    # [a, -a] alone: the center and offset are exactly 0 and the
+    # standardized values cancel exactly, but a^2 is near the top of
+    # binary64, so the variance interval is unavailable. The column stays
+    # anchored, warned for that, not as an imprecise center.
+    X = np.asfortranarray(np.array([[A], [-A]]))
+    path, messages = fit(X, np.array([0.0, 1.0]), family, lambdas=[2.0])
+    assert routes[-1][0] == WARNED
+    assert (path.center[0], path.center_offset[0]) == (0.0, 0.0) and path.anchored[0]
+    anchor = [
+        m for m in messages if "centered about an anchor without a certificate" in m
+    ]
+    assert len(anchor) == 1 and "its variance couldn't be enclosed" in anchor[0], (
+        messages
+    )
+    assert "standardized mean" not in anchor[0]
+    assert not any(IMPRECISE in m or SUMS in m or SPREAD in m for m in messages), (
+        messages
+    )
+
+
 def test_fixture_d_the_null_score_makes_the_automatic_grid_unrepresentable():
     X = np.asfortranarray(np.array([[2.0**53], [2.0**53], [2.0**53 + 2]]))
     y = np.array([1.0, 0.0, 0.0])
@@ -371,8 +395,11 @@ def test_acceptance_matches_main(cols, lambdas_given):
             warnings.simplefilter("ignore")
             path = bl.biglasso(X, y, family="gaussian", **kwargs)
     except ValueError as error:
-        if str(error).startswith(SCORE_DEPENDENT):
-            return
+        # exempt only what the ruling exempts: an automatic grid, on an input
+        # main's structural decisions would have entered
+        if not lambdas_given and isinstance(expected, frozenset):
+            if str(error).startswith(SCORE_DEPENDENT):
+                return
         assert isinstance(expected, str), (expected, str(error))
         assert str(error).startswith(expected)
         return
@@ -514,3 +541,161 @@ def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, monkeypatch):
         # a cheap Ordinary column is never reread
         assert cheap[used].all() and not cheap[~used].any(), case
     assert len(seen) == len(cases)
+
+
+# Stationarity on anchored columns, translation and the absorption soak -------
+
+from support.certificates import (  # noqa: E402
+    KKT_TOL,
+    gaussian_subgradient_residual,
+    subgradient_residual,
+)
+
+
+def anchored_design():
+    """Two anchored columns with nonzero offsets (2^54 + 4k has mean
+    2^54 + 6 and 2^53 + 2m mean 2^53 + 2 mean(m), neither in binary64), and
+    two ordinary dyadic ones."""
+    n = 64
+    i = np.arange(n)
+    k, m = i % 4, (i * 5) % 3
+    X = np.asfortranarray(
+        np.column_stack(
+            [
+                2.0**54 + 4.0 * k,
+                2.0**53 + 2.0 * m,
+                (i % 5 - 2) / 4,
+                ((i * 3) % 7 - 3) / 8,
+            ]
+        )
+    )
+    return X, k, m, i
+
+
+def exact_standardized(path, X):
+    """Z = [1, (x - mean) / scale], from exact means; theta at that center,
+    from the fitted model (exact arithmetic, then rounded once)."""
+    columns = [list(map(Fraction, map(float, X[:, j]))) for j in range(X.shape[1])]
+    means = [sum(c, Fraction(0)) / len(c) for c in columns]
+    Z = np.column_stack(
+        [np.ones(len(X))]
+        + [
+            [float((v - mu) / Fraction(path.scale[j])) for v in c]
+            for j, (c, mu) in enumerate(zip(columns, means, strict=True))
+        ]
+    )
+
+    def theta(k):
+        coef = path.coef[:, [k]].toarray().ravel()
+        at_mean = Fraction(float(path.centered_intercept[k])) + sum(
+            Fraction(float(b))
+            * (
+                mu
+                - Fraction(float(path.center[j]))
+                - Fraction(float(path.center_offset[j]))
+            )
+            for j, (b, mu) in enumerate(zip(coef, means, strict=True))
+        )
+        slopes = [
+            float(Fraction(float(b)) * Fraction(float(path.scale[j])))
+            for j, b in enumerate(coef)
+        ]
+        return np.array([float(at_mean), *slopes])
+
+    return Z, theta
+
+
+# Fails on main, observed for the Gaussian family: main's one-float centers
+# of the anchored columns miss their means, so the intercept and the slopes
+# miss their stationarity conditions.
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_anchored_fits_are_stationary_against_exact_mean_standardization(
+    family, routes
+):
+    X, k, m, i = anchored_design()
+    y = (
+        k / 2 - m / 4 + (i % 3) / 4
+        if family == "gaussian"
+        else ((k + (i % 3) >= 3) ^ (i % 7 == 0)).astype(float)
+    )
+    factors = [0.0, 1.0, 1.0, 2.0]
+    path, messages = fit(X, y, family, penalty_factor=factors, nlambda=6, eps=1e-14)
+    route = routes[-1]
+    assert list(route[:2]) == [ANCHORED, ANCHORED] and not messages, (route, messages)
+    assert (path.center_offset[:2] != 0).all()
+    assert_contract(path, X, route)
+    Z, theta = exact_standardized(path, X)
+    later = len(path) - 2
+    assert path.coef[:, [later]].nnz >= 2
+    for lam_index in (1, later, len(path) - 1):
+        residual = (
+            gaussian_subgradient_residual
+            if family == "gaussian"
+            else subgradient_residual
+        )(Z, y, theta(lam_index), path.lambdas[lam_index], path.alpha, factors)
+        assert np.max(np.abs(residual)) < KKT_TOL, (lam_index, residual)
+
+
+# Fails on main, observed: main's centers of X and of X - T differ by its
+# rounding, so the two paths differ.
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_integer_translation_leaves_the_standardized_problem_unchanged(family, routes):
+    # X's first column is 2^54 + 4k, k = i mod 4; X - T with T = 2^54 - 1000
+    # is 1000 + 4k, exactly. The mean 2^54 + 6 isn't binary64, but 1006 is:
+    # the anchored differences ((x - a) - d) and the ordinary x' - 1006 are
+    # the same exact values, with the same scale sqrt(20), and both columns
+    # take the centered kernels, so the standardized problems are identical.
+    X, k, m, i = anchored_design()
+    X = np.asfortranarray(X[:, [0, 2, 3]])
+    shifted = X.copy(order="F")
+    shifted[:, 0] -= 2.0**54 - 1000
+    assert (shifted[:, 0] == 1000 + 4 * k).all()
+    y = (
+        (k / 2 + (i % 3) / 4)
+        if family == "gaussian"
+        else ((k >= 2) ^ (i % 7 == 0)).astype(float)
+    )
+    far, _ = fit(X, y, family, nlambda=5, eps=1e-12)
+    near, _ = fit(shifted, y, family, nlambda=5, eps=1e-12)
+    assert routes[0][0] == ANCHORED and routes[1][0] == ORDINARY
+    assert far.scale[0] == near.scale[0] == math.sqrt(20)
+    h_far = (X[:, 0] - far.center[0]) - far.center_offset[0]
+    h_near = shifted[:, 0] - near.center[0]
+    np.testing.assert_array_equal(h_far, h_near)
+    np.testing.assert_array_equal(far.lambdas, near.lambdas)
+    if family == "gaussian":
+        # the same arithmetic on the same values, step for step
+        for name in ("centered_intercept", "iterations", "n_rejected", "deviance"):
+            np.testing.assert_array_equal(getattr(far, name), getattr(near, name))
+        assert (far.coef != near.coef).nnz == 0
+        np.testing.assert_array_equal(
+            far.decision_function(X), near.decision_function(shifted)
+        )
+
+
+@pytest.mark.soak
+def test_absorption_at_the_product_target_reaches_rescaled(routes):
+    # 2^27, -2^27, then N pairs +-1.99 (2N + 2 rows): every prefix sums
+    # exactly to 0, so the first center is 0; the running square sum reaches
+    # 2^55 at once, where binary64 values are 8 apart, so each fl(1.99^2)
+    # (under 4) is absorbed and main's square sum is exactly 2^55. With
+    # N = 10^8 main's squared scale is about 2.2e-8 below the variance,
+    # outside the 2e-8 target, so the column must be Rescaled, its
+    # compensated scale within the target.
+    pairs = 100_000_000
+    n = 2 * pairs + 2
+    x = np.empty(n)
+    x[0], x[1] = 2.0**27, -(2.0**27)
+    x[2::2], x[3::2] = 1.99, -1.99
+    b = Fraction(1.99)
+    variance = (2 * Fraction(2**27) ** 2 + 2 * pairs * b * b) / n
+    main_scale = math.sqrt(2.0**55 / n)
+    assert abs(Fraction(main_scale) ** 2 / variance - 1) > 2 * TAU
+    X = np.asfortranarray(
+        np.column_stack([x, np.where(np.arange(n) % 4 < 2, 1.0, -1.0)])
+    )
+    del x
+    path, _ = fit(X, np.zeros(n), "gaussian", lambdas=[1.0])
+    assert routes[-1][0] == RESCALED
+    assert path.center[0] == 0 and not path.anchored[0]
+    assert abs(Fraction(path.scale[0]) ** 2 / variance - 1) <= 2 * TAU

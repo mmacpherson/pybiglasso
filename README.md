@@ -543,30 +543,42 @@ with a comment beginning "Differs from R biglasso".
   can differ in their last bits even on ordinary data; where the raw
   intercept isn't representable as a float64, it is NaN, with a warning.
 - **Certified centering (default mode).** R centers each column at its
-  column sum divided by its row count, and scales it by the root mean square
-  about that center. A column near 2^54 that varies by a few units can have a
-  mean that no float64 value holds. Its standardized values then keep a
-  nonzero mean, and the scale exceeds the standard deviation. In default
-  mode, pybiglasso certifies, with outward-rounded bounds, that each used
-  column's standardized values have mean within 1e-8 of zero, and that its
-  scale's square is within a factor 1 ± 2e-8 of the column's variance. The
-  steps, in order:
-  1. It tries R's center and scale.
+  column sum divided by its row count, and derives its scale from raw
+  moments. pybiglasso computes the scale as the root mean square of the
+  centered differences, in both modes (see "Data far from zero"). A column
+  near 2^54 that varies by a few units can have a mean that no float64 value
+  holds. Its standardized values then keep a nonzero mean, and the scale
+  exceeds the standard deviation. In default mode, pybiglasso certifies,
+  with outward-rounded bounds, that each used column's standardized values
+  have mean within 1e-8 of zero, and that its scale's square is within a
+  factor 1 ± 2e-8 of the column's variance. The steps, in order:
+  1. It tries that first center and centered scale, unless the first
+     center's measured error is material, which applies even when one
+     corrected center rounds back to the first.
   2. It tries the same center with a compensated scale.
   3. It *anchors* the column: it standardizes `((x - a) - d) / s` about a
      float64 anchor `a` near the mean, with `d` the mean of the rounded
-     differences, which a second float can hold where one can't. It records
-     `center_offset` and `anchored` beside `center` and `scale`.
-  4. If no certificate can be formed (sums too large to check, or a spread
-     too close to the cutoff), it keeps the standardization it used before
-     these certificates existed, and warns.
+     differences, which a second float can hold where one can't. It tries
+     a second anchor once. It records `center_offset` and `anchored` beside
+     `center` and `scale`.
+  4. If the second anchor gives a finite, usable scale that can't be
+     certified, the column keeps that anchored standardization, and the fit
+     warns, naming the check that failed.
+  5. If no candidate can be formed (sums too large to check, or a spread
+     too close to the cutoff), the column keeps the standardization it used
+     before these certificates existed, and the fit warns.
 
-  The check first uses the column's ordinary sums, and rereads the column
-  for compensated sums only when that is inconclusive. Which columns are
-  used, and which inputs are rejected, are decided as before. The certificates assume the default floating-point environment
-  (round to nearest, subnormals kept), checked on every thread; otherwise a
-  fit proceeds without them. [docs/centering.md](docs/centering.md) gives
-  the arithmetic. `r_compatible=True` keeps R's center and scale.
+  The two targets hold for every certified column. They aren't promised
+  for a column under step 4 or 5, or for a fit without the default
+  floating-point environment (round to nearest, subnormals kept), which is
+  checked on every thread. Such a fit proceeds without certificates, as
+  before. The check first uses the column's ordinary sums, and rereads the
+  column for compensated sums only when that is inconclusive. Which
+  columns are used, and the structural rejections (nonfinite values, values
+  too large to standardize, no varying feature), are decided as before.
+  Whether a score-dependent automatic grid is representable can differ (see
+  "First lambda" below). [docs/centering.md](docs/centering.md) gives the
+  arithmetic. `r_compatible=True` keeps the first center and scale.
 - **Arithmetic order.** R sums serially; pybiglasso sums in a fixed order
   across several accumulators, so SIMD and threads don't change its results,
   and groups some products and quotients differently. Results can differ from
@@ -607,16 +619,19 @@ with a comment beginning "Differs from R biglasso".
 
 **Logistic regression.**
 
-- **First lambda.** R scores each column against `y` to set the automatic
-  grid's largest lambda. Against `y`, a standardized column's score picks up
-  the mean response times its standardized mean, which rounding can leave
-  nonzero. In default mode, pybiglasso scores against the null model's
-  residual `y - mean(y)`, so the largest lambda is the null model's
-  gradient. With unpenalized columns the grid already comes from the
-  residual their fit leaves, and supplied lambdas are unaffected. Because
-  the score can change, an automatic grid that R's score would leave finite
-  (or all zero) can be unrepresentable here, which raises `ValueError` as
-  above. `r_compatible=True` scores against `y`.
+- **First lambda.** R sets the automatic grid's largest lambda from each
+  column's score against `y`: the largest absolute score of a penalized
+  column, divided by `alpha` and that column's penalty factor. Against `y`,
+  a standardized column's score picks up the mean response times its
+  standardized mean, which rounding can leave nonzero. In default mode, with
+  the default floating-point environment, pybiglasso scores against the
+  null model's residual `y - mean(y)`, so the largest lambda is the null
+  model's gradient, in the same form. With unpenalized columns the grid
+  already comes from the residual their fit leaves, and supplied lambdas
+  are unaffected. Because the score can change, an automatic grid that the
+  score against `y` would leave finite (or all zero) can be unrepresentable
+  here, which raises `ValueError` as above. `r_compatible=True` scores
+  against `y`.
 - **Elastic-net update.** For `alpha < 1`, R's logistic coordinate update divides by
   `v * (1 + l2)`, where the elastic-net objective in its documentation calls
   for `v + l2`, so the two solve somewhat different problems. pybiglasso uses

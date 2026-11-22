@@ -151,6 +151,7 @@ def record(output):
         designs.pop("arrow-mixed")
         del X
         temporary.cleanup()
+    cases.update(anchored_cases(np, bl))
     snapshot = dict(
         machine=platform.machine().lower(),
         system=platform.system(),
@@ -163,13 +164,68 @@ def record(output):
     )
 
 
+def fit_arrays(fit):
+    coef = fit.coef.tocsc()
+    return dict(
+        lambdas=fit.lambdas,
+        intercept=fit.intercept,
+        coef_data=coef.data,
+        coef_indices=coef.indices,
+        coef_indptr=coef.indptr,
+        iterations=fit.iterations,
+        n_rejected=fit.n_rejected,
+        center=fit.center,
+        scale=fit.scale,
+        deviance=fit.deviance,
+        centered_intercept=fit.centered_intercept,
+        center_offset=fit.center_offset,
+        anchored=fit.anchored,
+    )
+
+
+def anchored_cases(np, bl):
+    """Fits whose first column is anchored, with a nonzero offset and an
+    active coefficient: 2^54 + 4k, k = i mod 4, has mean 2^54 + 6, between
+    binary64 values, so default mode standardizes it as ((x - a) - d) / s.
+    The other columns and the responses are exact dyadic values."""
+    n = 64
+    k = np.arange(n) % 4
+    i = np.arange(n)
+    X = np.asfortranarray(
+        np.column_stack([2.0**54 + 4.0 * k, (i % 5 - 2) / 4, ((i * 3) % 7 - 3) / 8])
+    )
+    responses = {
+        "binomial": ((k >= 2) ^ (i % 7 == 0)).astype(np.float64),
+        "gaussian": k / 2 + (i % 3) / 4,
+    }
+    cases = {}
+    for family in FAMILIES:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fit = bl.biglasso(
+                X, responses[family], family=family, alpha=1.0, nlambda=6, n_threads=2
+            )
+        assert fit.anchored[0] and fit.center_offset[0] != 0, family
+        assert fit.coef[[0], :].nnz > 0, family
+        fit_bits = {
+            key: array_bits(value, include_data=True)
+            for key, value in fit_arrays(fit).items()
+        }
+        fit_bits["prediction"] = array_bits(fit.decision_function(X))
+        cases[f"anchored/family={family}"] = dict(
+            inputs={"X": array_bits(X), "y": array_bits(responses[family])},
+            fit=fit_bits,
+        )
+    return cases
+
+
 EXPECTED = {
     f"{name}/dtype={dtype}/family={family}/alpha={alpha}"
     for name in PROBLEMS
     for dtype in DTYPES
     for family in FAMILIES
     for alpha in ALPHAS
-}
+} | {f"anchored/family={family}" for family in FAMILIES}
 
 
 def load_reference(reference):
