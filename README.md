@@ -248,6 +248,10 @@ few operations differently.
 - **Shifted data.** Adding 1e8 to every column of X leaves the solution
   unchanged and still optimal; this is the case described under Differences
   as data far from zero.
+- **Centering.** On named far-from-zero, near-cutoff and ordinary columns,
+  through every storage and row selection, each certified column's
+  standardized mean and scale are checked exactly, in rational arithmetic,
+  against the 1e-8 targets.
 
 ```
 uv run pytest               # against stored R output; no R needed
@@ -520,16 +524,11 @@ with a comment beginning "Differs from R biglasso".
   (say, values near 1e8 that vary by 1), standardizing from raw sums loses
   precision in floating point. R's scales, and so its fit, can be affected
   without a warning; in our tests some scales came out as NaN. pybiglasso
-  computes these columns' moments from centered values. A column whose values
-  are huge next to their spread (near 2^54, varying by a few units) can still
-  have a mean that float64 cannot represent. pybiglasso warns and names usable
-  columns whose measured remaining standardized mean exceeds 1e-6 in magnitude.
-  This can make the fit, its intercept especially, inaccurate. An absent warning
-  doesn't guarantee accurate scaling or an accurate raw intercept: even a
-  well-centered fit can lose precision when its intercept is expressed on X's
-  raw scale, which is why default-mode predictions use the centered form (see
-  "Predictions" below). Subtract a reference value, such as each column's
-  minimum, before fitting such data.
+  computes these columns' moments from centered values, and in default mode
+  certifies each column's standardization (see "Certified centering" below).
+  Even a well-centered fit can lose precision when its intercept is
+  expressed on X's raw scale, which is why default-mode predictions use the
+  centered form (see "Predictions" below).
 - **Predictions (default mode).** R predicts from the coefficients and
   intercept on X's raw scale, `X %*% beta + a0`. pybiglasso's default mode
   evaluates the same model in centered form: `centered_intercept` plus each
@@ -543,13 +542,30 @@ with a comment beginning "Differs from R biglasso".
   remain available as a rounded export of the same model, so the two forms
   can differ in their last bits even on ordinary data; where the raw
   intercept isn't representable as a float64, it is NaN, with a warning.
-- **Residual centering (default mode).** R uses the column sum divided by its
-  row count as the center. When a usable column's measured standardized mean
-  exceeds 1e-6 in magnitude, pybiglasso's default mode adds the mean of its
-  centered values to that center, then recomputes the moments in another
-  streaming pass if the center changed. This is a partial repair: one float64 center cannot always
-  represent the mean, and the warning above can remain. `r_compatible=True`
-  keeps the column-sum center and two-pass scale.
+- **Certified centering (default mode).** R centers each column at its
+  column sum divided by its row count, and scales it by the root mean square
+  about that center. A column near 2^54 that varies by a few units can have a
+  mean that no float64 value holds. Its standardized values then keep a
+  nonzero mean, and the scale exceeds the standard deviation. In default
+  mode, pybiglasso certifies, with outward-rounded bounds, that each used
+  column's standardized values have mean within 1e-8 of zero, and that its
+  scale's square is within a factor 1 ± 2e-8 of the column's variance. The
+  steps, in order:
+  1. It tries R's center and scale.
+  2. It tries the same center with a compensated scale.
+  3. It *anchors* the column: it standardizes `((x - a) - d) / s` about a
+     float64 anchor `a` near the mean, with `d` the mean of the rounded
+     differences, which a second float can hold where one can't. It records
+     `center_offset` and `anchored` beside `center` and `scale`.
+  4. If no certificate can be formed (sums too large to check, or a spread
+     too close to the cutoff), it keeps the standardization it used before
+     these certificates existed, and warns.
+
+  Which columns are used, and which inputs are rejected, are decided as
+  before. The certificates assume the default floating-point environment
+  (round to nearest, subnormals kept), checked on every thread; otherwise a
+  fit proceeds without them. [docs/centering.md](docs/centering.md) gives
+  the arithmetic. `r_compatible=True` keeps R's center and scale.
 - **Arithmetic order.** R sums serially; pybiglasso sums in a fixed order
   across several accumulators, so SIMD and threads don't change its results,
   and groups some products and quotients differently. Results can differ from
@@ -590,6 +606,16 @@ with a comment beginning "Differs from R biglasso".
 
 **Logistic regression.**
 
+- **First lambda.** R scores each column against `y` to set the automatic
+  grid's largest lambda. Against `y`, a standardized column's score picks up
+  the mean response times its standardized mean, which rounding can leave
+  nonzero. In default mode, pybiglasso scores against the null model's
+  residual `y - mean(y)`, so the largest lambda is the null model's
+  gradient. With unpenalized columns the grid already comes from the
+  residual their fit leaves, and supplied lambdas are unaffected. Because
+  the score can change, an automatic grid that R's score would leave finite
+  (or all zero) can be unrepresentable here, which raises `ValueError` as
+  above. `r_compatible=True` scores against `y`.
 - **Elastic-net update.** For `alpha < 1`, R's logistic coordinate update divides by
   `v * (1 + l2)`, where the elastic-net objective in its documentation calls
   for `v + l2`, so the two solve somewhat different problems. pybiglasso uses

@@ -304,6 +304,8 @@ def fit_path(
         intercept=np.log(ybar / (1 - ybar)),
         eta=np.full(nrow, np.log(ybar / (1 - ybar))),
         beta=np.zeros(len(used)),
+        # the null model's gradient, as Rust's supported default fits score
+        # an automatic grid's first lambda (R scores against y)
         scores=compute_z(problem.X, y - ybar),
         active=np.zeros(len(used), dtype=bool),
         strong=np.zeros(len(used), dtype=bool),
@@ -375,6 +377,14 @@ def fit_path(
 
 def center_scale(X):
     """Each column's mean and population standard deviation.
+
+    The mathematical standardization, not a model of the Rust arithmetic:
+    in default mode Rust certifies each used column to within 1e-8 of it in
+    standardized mean, and to 2e-8 in squared scale (an Ordinary, Rescaled
+    or anchored route; see docs/centering.md), and compatibility mode keeps
+    R's arithmetic. The routes, Legacy and the floating-point checks aren't
+    mirrored here: the certificates are checked exactly in
+    test_certified_centering.py instead.
 
     Rust: `center_scale`; R: `standardize_and_get_residual`.
     """

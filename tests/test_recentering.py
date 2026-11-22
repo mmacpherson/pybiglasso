@@ -120,36 +120,51 @@ def test_binomial_nonseparable_stationarity(monkeypatch):
     # cancellation-prone raw X @ beta + a as this stationarity oracle.
 
 
-@pytest.mark.parametrize(
-    "offsets,changed", [([0, 4, 8, 12] * 4, True), ([0, 0, 4], False)]
-)
-@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("offsets", [[0, 4, 8, 12] * 4, [0, 0, 4]])
 @pytest.mark.parametrize("family", ["gaussian", "binomial"])
-def test_unrepresentable_center_keeps_warning(offsets, changed, compatible, family):
+def test_unrepresentable_center_keeps_warning_in_compatibility_mode(offsets, family):
     base = 2**54
     X = np.array([base + x for x in offsets], dtype=float)[:, None]
     exact_values = [Fraction(float(x)) for x in X[:, 0]]
-    exact_mean = sum(exact_values) / len(X)
     center = 0.0
     for x in X[:, 0]:
         center += float(x)
     center /= len(X)
-    expected = center if compatible else float(exact_mean)
     with pytest.warns(UserWarning, match="too far from zero"):
         path = bl.biglasso(
             X,
             (np.arange(len(X)) % 2).astype(float),
             family=family,
             lambdas=[1.0],
-            r_compatible=compatible,
+            r_compatible=True,
         )
-    assert path.center[0] == expected
-    if not compatible:
-        assert (path.center[0] != center) == changed
+    assert path.center[0] == center
     residuals = [v - Fraction(float(path.center[0])) for v in exact_values]
     assert sum(residuals) != 0
     rms_squared = sum(r * r for r in residuals) / len(X)
     np.testing.assert_allclose(path.scale[0] ** 2, float(rms_squared), rtol=2e-15)
+
+
+@pytest.mark.parametrize("offsets", [[0, 4, 8, 12] * 4, [0, 0, 4]])
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_unrepresentable_center_is_anchored_in_default_mode(offsets, family):
+    # No binary64 value holds the mean, so default mode anchors the column:
+    # its standardized values ((x - a) - d) / s have mean within 1e-8 of 0
+    # and s^2 is within 2e-8 of the variance, exactly, so it doesn't warn.
+    base = 2**54
+    X = np.array([base + x for x in offsets], dtype=float)[:, None]
+    exact_values = [Fraction(float(x)) for x in X[:, 0]]
+    exact_mean = sum(exact_values) / len(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        path = bl.biglasso(
+            X, (np.arange(len(X)) % 2).astype(float), family=family, lambdas=[1.0]
+        )
+    assert path.anchored[0]
+    z = ((X[:, 0] - path.center[0]) - path.center_offset[0]) / path.scale[0]
+    assert abs(sum(map(Fraction, z))) / len(z) <= Fraction(1e-8)
+    variance = sum((v - exact_mean) ** 2 for v in exact_values) / len(X)
+    assert abs(Fraction(path.scale[0]) ** 2 / variance - 1) <= 2 * Fraction(1e-8)
 
 
 @pytest.mark.parametrize("family", ["gaussian", "binomial"])
