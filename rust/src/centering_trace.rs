@@ -283,10 +283,13 @@ fn trace_fit<D: Design>(fit: &Fit<'_, D>, controls: Option<&Controls>, rec: &mut
     if s.nonfinite || !s.centering.scale.is_finite() || s.centering.scale <= 0. {
         return;
     }
-    // The Gaussian kernel's standardized values: shifting a zero residual by
-    // -1 leaves r = 0 - (-1 * z) = z exactly, in the fitted rows.
+    // The Gaussian kernel's standardized values: every path of the kernel
+    // (SIMD body, tail, masked rows) updates r - shift * z, so shifting a
+    // residual of -0 by -1 leaves r = -0 - (-1 * z) = z exactly in the
+    // fitted rows, signed zeros included: -0 - (+0) = -0 for z = -0 and
+    // -0 - (-0) = +0 for z = +0. (From +0, both zeros would read as +0.)
     rec.section("kernel z");
-    let mut residual = Rows::new(fit.x.nrow(), 0.0);
+    let mut residual = Rows::new(fit.x.nrow(), -0.0);
     update_blocked(&column, &mut residual, fit.mask, -1.0, &s.centering);
     // Each row's operations as the kernel's expression states them, then
     // the kernel's own result, which must be the last division's: the
@@ -324,4 +327,37 @@ fn centering_trace_child() {
         }
     }
     std::fs::write(output, out).unwrap();
+}
+
+#[test]
+fn kernel_readback_keeps_the_sign_of_a_zero() {
+    // The audit's two witnesses: in the first, row 1, -2^-1074 about center
+    // +0 with scale sqrt(32), divides to -0; the second holds +-0, +-2^-1074
+    // and +-1. Each also repeated, so the column has a SIMD body as well as
+    // a tail.
+    let witnesses = [
+        "0,9223372036854775809,4620693217682128896,13844065254536904704",
+        "0,9223372036854775808,1,9223372036854775809,4607182418800017408,13830554455654793216",
+    ];
+    for values in witnesses.iter().flat_map(|one| [one.to_string(), [*one; 4].join(",")]) {
+        for extra in ["", " compat=1"] {
+            let case = Case::parse(&format!("values={values} dtype=f64 tau=4487126258331716666{extra}")).unwrap();
+            let lines = case.trace();
+            let divisions: Vec<&String> = lines.iter().filter(|l| l.contains(r#""name":"kernel: / scale""#)).collect();
+            let kernels: Vec<&String> = lines.iter().filter(|l| l.contains(r#""op":"kernel""#)).collect();
+            assert_eq!(divisions.len(), kernels.len());
+            assert!(!kernels.is_empty());
+            let field = |line: &str, key: &str| -> u64 {
+                let rest = &line[line.find(key).unwrap() + key.len()..];
+                rest[..rest.find([',', '}']).unwrap()].parse().unwrap()
+            };
+            let mut negative_zero = 0;
+            for (division, kernel) in divisions.iter().zip(&kernels) {
+                let z = field(kernel, r#""z":"#);
+                assert_eq!(field(division, r#""raw":"#), z, "{kernel}");
+                negative_zero += usize::from(z == (-0f64).to_bits());
+            }
+            assert!(negative_zero > 0, "the case must divide to -0");
+        }
+    }
 }
