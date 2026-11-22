@@ -33,6 +33,7 @@ fn path(center: Vec<f64>, scale: Vec<f64>, col_map: Vec<usize>) -> Path {
         anchored: vec![false; p],
         scale,
         route: vec![Route::Unchecked; p],
+        cheap: vec![false; p],
         mask_safe: true,
         supported: false,
         imprecise: vec![],
@@ -178,9 +179,12 @@ fn centering_adds_only_one_streaming_read_to_eligible_columns() {
             fit.center_scale().unwrap();
             // Default mode at 2^50: the prefix sums drop each +2, so the
             // first center is 2^50 and #111 corrects it to 2^50 + 1 (main's
-            // third pass). The compensated sum is exact, so the anchor is
-            // 2^50 + 1 too, and its pass certifies: four passes.
-            let passes = if !compatible && base != 0.0 { 4 } else { 2 };
+            // third pass). P111 bypasses the cheap Ordinary test, so a
+            // fourth pass gathers the compensated sums about the first
+            // center (unless pass 2 gathered them). Their sum is exact, so
+            // the anchor is 2^50 + 1 too, and its pass certifies.
+            let compensated = if centering::CHEAP_FIRST { 1 } else { 0 };
+            let passes = if !compatible && base != 0.0 { 4 + compensated } else { 2 };
             assert_eq!(x.reads.load(Ordering::Relaxed), passes * 4096);
         }
     }

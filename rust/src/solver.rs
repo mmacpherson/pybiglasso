@@ -166,6 +166,10 @@ pub(crate) struct Path {
     /// Each column's route; the bindings report it for tests
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) route: Vec<Route>,
+    /// Whether each column was certified Ordinary by the cheap first test;
+    /// reported for tests
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) cheap: Vec<bool>,
     pub(crate) col_map: Vec<usize>,
     pub(crate) lambda: Vec<f64>,
     pub(crate) intercept: Vec<f64>,
@@ -184,6 +188,7 @@ pub(crate) struct Standardization {
     pub(crate) anchored: Vec<bool>,
     pub(crate) scale: Vec<f64>,
     pub(crate) route: Vec<Route>,
+    pub(crate) cheap: Vec<bool>,
     /// With a mask, whether the rows it leaves out are safe to sweep (see
     /// LEFT_OUT_Z_MAX); always true otherwise
     pub(crate) mask_safe: bool,
@@ -205,6 +210,7 @@ struct ColumnStandardization {
     centering: Centering,
     route: Route,
     uncertified: Option<Uncertified>,
+    cheap: bool,
     /// The rows being fit hold NaN or infinity
     nonfinite: bool,
     /// The rows a mask leaves out are safe to sweep
@@ -212,6 +218,11 @@ struct ColumnStandardization {
     /// Main's mean of its centered values, which should be exactly 0
     center_error: f64,
 }
+
+/// What centered_sums adds to today's sums.
+const TODAY: u8 = 0;
+const ABS: u8 = 1;
+const COMPENSATED: u8 = 2;
 
 /// A column's sums about a center, over the rows being fit.
 #[derive(Clone, Copy)]
@@ -243,6 +254,7 @@ impl Path {
             anchored: s.anchored,
             scale: s.scale,
             route: s.route,
+            cheap: s.cheap,
             col_map,
             lambda: vec![0.0; nl],
             intercept: vec![intercept; nl],
@@ -324,6 +336,7 @@ impl<D: Design> Fit<'_, D> {
             anchored: columns.iter().map(|c| c.centering.anchored).collect(),
             scale: columns.iter().map(|c| c.centering.scale).collect(),
             route: columns.iter().map(|c| c.route).collect(),
+            cheap: columns.iter().map(|c| c.cheap).collect(),
             mask_safe: columns.iter().all(|c| c.left_out_safe),
             supported,
             imprecise,
@@ -357,9 +370,13 @@ impl<D: Design> Fit<'_, D> {
         // fit the added accumulators, from the same values in the same order
         let controls = controls.filter(|_| !nonfinite);
         t.section("pass 2");
-        let (first_sums, added) = match controls {
-            Some(_) => self.centered_sums::<_, _, true>(c, first_center, t),
-            None => self.centered_sums::<_, _, false>(c, first_center, t),
+        // a cheap first test needs only the naive sum of |e| beside today's sums
+        let cheap = controls.is_some_and(|k| k.cheap_first(self.n_fit));
+        t.note("cheap first", f64::from(u8::from(cheap)));
+        let (first_sums, added, abs_sum) = match controls {
+            Some(_) if cheap => self.centered_sums::<_, _, ABS>(c, first_center, t),
+            Some(_) => self.centered_sums::<_, _, COMPENSATED>(c, first_center, t),
+            None => self.centered_sums::<_, _, TODAY>(c, first_center, t),
         };
         t.section("main");
         let first_variance = rn(t, "squares / n", Op::Div, first_sums.squares, nf);
@@ -367,14 +384,17 @@ impl<D: Design> Fit<'_, D> {
         let first_residual_mean = rn(t, "first residual mean", Op::Div, first_sums.deviations, nf);
         // Main's sequence, verbatim
         let (mut center, mut sums, mut scale) = (first_center, first_sums, first_scale);
-        if t.traced() {
-            trace_correction(t, nonfinite, center, scale, first_residual_mean, self.params.r_compatible);
-        }
         // deviations: what the centered values leave over, which binary64
         // rounding of the center (or of its sum) leaves nonzero
-        if !nonfinite
-            && let Some(corrected) = corrected_center(center, scale, first_residual_mean, self.params.r_compatible)
-        {
+        let correction = if nonfinite {
+            None
+        } else {
+            corrected_center(center, scale, first_residual_mean, self.params.r_compatible)
+        };
+        if t.traced() {
+            trace_correction(t, nonfinite, (center, scale, first_residual_mean), self.params.r_compatible, correction);
+        }
+        if let Some(corrected) = correction {
             // Differs from R biglasso: R retains the raw-sum mean.
             // Default mode partially repairs a material residual mean;
             // ordinary columns and compatibility keep their old bits.
@@ -383,7 +403,7 @@ impl<D: Design> Fit<'_, D> {
             // rounded differences about this new, one-float center.
             center = corrected;
             t.section("main correction pass");
-            sums = self.centered_sums::<_, _, false>(c, center, t).0;
+            sums = self.centered_sums::<_, _, TODAY>(c, center, t).0;
             t.section("main");
             let variance = rn(t, "squares / n", Op::Div, sums.squares, nf);
             scale = sqrt(t, "corrected scale", variance);
@@ -395,18 +415,22 @@ impl<D: Design> Fit<'_, D> {
         let usable = center.is_finite() && scale.is_finite();
         let selected = match controls {
             _ if usable && scale <= SCALE_MIN => {
-                centering::Selected { route: Route::Dropped, centering: main, uncertified: None }
+                centering::Selected { route: Route::Dropped, centering: main, uncertified: None, cheap: false }
             }
             Some(controls) if usable => {
-                let first = FirstPass {
-                    center: first_center,
-                    scale: first_scale,
-                    residual_mean: first_residual_mean,
-                    moments: added.moments(self.n_fit, t),
+                // a snapshot of pass 2's sums about the first center, taken
+                // before #111 can replace main's moments
+                let stage = if cheap {
+                    let (d, q) = (first_sums.deviations, first_sums.squares);
+                    centering::Stage::Cheap(centering::Naive { n: self.n_fit, d, q, a: abs_sum })
+                } else {
+                    centering::Stage::Compensated(added.moments(self.n_fit, t))
                 };
+                let first =
+                    FirstPass { center: first_center, scale: first_scale, residual_mean: first_residual_mean, stage };
                 self.select(c, &first, main, controls, t)
             }
-            _ => centering::Selected { route: Route::Unchecked, centering: main, uncertified: None },
+            _ => centering::Selected { route: Route::Unchecked, centering: main, uncertified: None, cheap: false },
         };
         let k = selected.centering;
         t.section("left out");
@@ -432,6 +456,7 @@ impl<D: Design> Fit<'_, D> {
             centering: k,
             route: selected.route,
             uncertified: selected.uncertified,
+            cheap: selected.cheap,
             nonfinite,
             left_out_safe,
             center_error,
@@ -439,16 +464,18 @@ impl<D: Design> Fit<'_, D> {
     }
 
     /// The sums of squares and of deviations about `center`, in the order
-    /// for_each_fitted visits the rows; with CERTIFY, the added accumulators
-    /// too, as separate variables from the same differences.
-    fn centered_sums<C: Col, T: Trace, const CERTIFY: bool>(
+    /// for_each_fitted visits the rows; with ADDED, the added sums too, as
+    /// separate variables from the same differences: the naive sum of |e|
+    /// (ABS), or the compensated accumulators (COMPENSATED).
+    fn centered_sums<C: Col, T: Trace, const ADDED: u8>(
         &self,
         c: &C,
         center: f64,
         t: &mut T,
-    ) -> (CenteredSums, centering::Accumulators) {
+    ) -> (CenteredSums, centering::Accumulators, f64) {
         let mut sums = CenteredSums { squares: 0.0, deviations: 0.0 };
         let mut added = centering::Accumulators::default();
+        let mut abs_sum = 0.0;
         self.for_each_fitted(c, |v| {
             let before = sums;
             let d = v - center;
@@ -461,13 +488,21 @@ impl<D: Design> Fit<'_, D> {
                 t.op("today: squares", "add", &[before.squares, square], squares, None, Some(squares));
                 t.op("today: deviations", "add", &[before.deviations, d], deviations, None, Some(deviations));
             }
-            if CERTIFY {
+            if ADDED == ABS {
+                let (previous, magnitude) = (abs_sum, d.abs());
+                abs_sum += magnitude;
+                if t.traced() {
+                    t.op("abs e", "abs", &[d], magnitude, None, Some(magnitude));
+                    t.op("sum |e|", "add", &[previous, magnitude], abs_sum, None, Some(abs_sum));
+                }
+            }
+            if ADDED == COMPENSATED {
                 added.add(d, t);
             }
         });
         t.note("naive squares", sums.squares);
         t.note("naive deviations", sums.deviations);
-        (sums, added)
+        (sums, added, abs_sum)
     }
 
     /// Visits a column's values in the rows being fit: in row_indices' order
@@ -524,21 +559,29 @@ impl<D: Design> Fit<'_, D> {
     }
 }
 
-/// Traces #111's decision by evaluating corrected_center's expressions
-/// beside it (the trace only; the fit calls corrected_center).
-fn trace_correction<T: Trace>(t: &mut T, nonfinite: bool, mean: f64, scale: f64, residual_mean: f64, compatible: bool) {
+/// Traces #111's decision: the production outcome (`correction`, from
+/// corrected_center) as notes, and corrected_center's ratio and addition as
+/// side events, evaluated beside it whether or not production reached them.
+fn trace_correction<T: Trace>(
+    t: &mut T,
+    nonfinite: bool,
+    (mean, scale, residual_mean): (f64, f64, f64),
+    compatible: bool,
+    correction: Option<f64>,
+) {
     t.section("#111");
     let flag = |b: bool| f64::from(u8::from(b));
     t.note("nonfinite", flag(nonfinite));
     t.note("compatible", flag(compatible));
+    t.note("P111", flag(material_center_error(mean, scale, residual_mean)));
+    t.note("center changed", flag(correction.is_some()));
+    t.note("corrected center", correction.unwrap_or(mean));
+    t.side(true);
     let ratio = rn(t, "residual mean / scale", Op::Div, residual_mean, scale);
     let size = ratio.abs();
     t.op("|residual mean / scale|", "abs", &[ratio], size, None, Some(size));
-    let material = material_center_error(mean, scale, residual_mean);
-    t.note("P111", flag(material));
-    let corrected = rn(t, "corrected center", Op::Add, mean, residual_mean);
-    let changed = !nonfinite && !compatible && material && corrected.is_finite() && corrected != mean;
-    t.note("center changed", flag(changed));
+    rn(t, "corrected center", Op::Add, mean, residual_mean);
+    t.side(false);
 }
 
 /// Traces the left-out rows' safety check with the same expressions:
@@ -550,6 +593,10 @@ fn trace_left_out<T: Trace>(t: &mut T, k: &Centering, out: (f64, f64, bool), dev
     t.note("out_hi", hi);
     t.note("out_finite", flag(finite));
     t.note("any left out", flag(lo <= hi));
+    t.note("out_deviation", deviation);
+    t.note("left-out safe", flag(safe));
+    // production's own expressions, re-evaluated beside it
+    t.side(true);
     if lo <= hi {
         for (name, x) in [("h(out_lo)", lo), ("h(out_hi)", hi)] {
             let e = rn(t, name, Op::Sub, x, k.center);
@@ -558,9 +605,8 @@ fn trace_left_out<T: Trace>(t: &mut T, k: &Centering, out: (f64, f64, bool), dev
             }
         }
     }
-    t.note("out_deviation", deviation);
     rn(t, "LEFT_OUT_Z_MAX scale", Op::Mul, LEFT_OUT_Z_MAX, k.scale);
-    t.note("left-out safe", flag(safe));
+    t.side(false);
 }
 
 /// numpy.linspace(start, stop, num), element for element.

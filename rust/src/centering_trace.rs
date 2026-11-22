@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 #[derive(Default)]
 pub(crate) struct Recorder {
     stage: &'static str,
+    side: bool,
     pub(crate) lines: Vec<String>,
 }
 
@@ -25,7 +26,8 @@ fn bits(v: f64) -> u64 {
 
 impl Recorder {
     fn push(&mut self, name: &str, op: &str, rest: &str) {
-        self.lines.push(format!(r#"{{"stage":"{}","name":"{}","op":"{}"{}}}"#, self.stage, name, op, rest));
+        let side = if self.side { r#","side":true"# } else { "" };
+        self.lines.push(format!(r#"{{"stage":"{}","name":"{}","op":"{}"{}{}}}"#, self.stage, name, op, rest, side));
     }
 }
 
@@ -66,6 +68,9 @@ impl Trace for Recorder {
     }
     fn section(&mut self, name: &'static str) {
         self.stage = name;
+    }
+    fn side(&mut self, on: bool) {
+        self.side = on;
     }
     fn traced(&self) -> bool {
         true
@@ -115,7 +120,10 @@ impl Case {
     /// - `chunks=k`: an Arrow-style column of k-row chunks
     /// - `compat=1`: compatibility mode (the ladder doesn't run)
     /// - `tau=bits`: the target, as binary64 bits
-    /// - `fail=ordinary,rescaled,anchored,reanchored,sums`: forced failures
+    /// - `fail=cheap,ordinary,rescaled,anchored,reanchored,sums`: forced
+    ///   failures (`cheap` is the cheap first Ordinary test)
+    /// - `ordinary=cheap|audited`: the Ordinary certificate (default: the
+    ///   build's)
     pub(crate) fn parse(line: &str) -> Result<Self, String> {
         let (mut dtype, mut raw, mut rows, mut mask, mut chunks) = ("f64", "", None, false, None);
         let (mut compatible, mut controls) = (false, Controls::default());
@@ -131,12 +139,14 @@ impl Case {
                 "select" => mask = value == "mask",
                 "chunks" => chunks = Some(value.parse::<usize>().map_err(|e| e.to_string())?),
                 "compat" => compatible = value == "1",
+                "ordinary" => controls.cheap = value == "cheap",
                 "tau" => {
                     controls.tau = f64::from_bits(value.parse().map_err(|e: std::num::ParseIntError| e.to_string())?)
                 }
                 "fail" => {
                     for name in value.split(',') {
                         match name {
+                            "cheap" => controls.fail.cheap = true,
                             "ordinary" => controls.fail.ordinary = true,
                             "rescaled" => controls.fail.rescaled = true,
                             "anchored" => controls.fail.anchored = true,
@@ -299,11 +309,13 @@ fn trace_fit<D: Design>(fit: &Fit<'_, D>, controls: Option<&Controls>, rec: &mut
     let mut hint = 0;
     for i in (0..fit.x.nrow()).filter(|&i| fit.fits(i)) {
         let x = column.at_seq(i, &mut hint);
+        rec.side(true);
         let mut h = rn(rec, "kernel: x - center", Op::Sub, x, k.center);
         if k.anchored {
             h = rn(rec, "kernel: - offset", Op::Sub, h, k.offset);
         }
         rn(rec, "kernel: / scale", Op::Div, h, k.scale);
+        rec.side(false);
         rec.push("kernel z", "kernel", &format!(r#","x":{},"z":{}"#, bits(x), bits(residual[i])));
     }
 }

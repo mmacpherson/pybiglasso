@@ -38,6 +38,7 @@ fn to_dict<'py>(py: Python<'py>, path: Path) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("scale", path.scale.into_pyarray(py))?;
     // Each column's route (solver::Route's numbers), reported for tests
     d.set_item("route", path.route.iter().map(|&r| r as u8).collect::<Vec<_>>().into_pyarray(py))?;
+    d.set_item("cheap_ordinary", path.cheap.into_pyarray(py))?;
     d.set_item("col_map", path.col_map.into_iter().map(|x| x as i64).collect::<Vec<_>>().into_pyarray(py))?;
     d.set_item("lambda_", path.lambda.into_pyarray(py))?;
     d.set_item("intercept", path.intercept.into_pyarray(py))?;

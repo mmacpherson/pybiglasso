@@ -544,6 +544,7 @@ def _fit_path(X, y, row_indices, params, n_threads, on_lambda, family):
     )
     path.pop("row_path")  # gathered or masked rows; reported for tests
     path.pop("route")  # each column's standardization route; reported for tests
+    path.pop("cheap_ordinary")  # Ordinary by the cheap first test; for tests
     events = path.pop("events")
     path["imprecise_center"] = [j for kind, j in events if kind == "imprecise_center"]
     path["uncertified"] = {

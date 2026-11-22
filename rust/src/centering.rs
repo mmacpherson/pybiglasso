@@ -89,6 +89,11 @@ pub(crate) trait Trace {
     /// A decision, a count or an exact operation's result
     #[inline(always)]
     fn note(&mut self, _name: &'static str, _value: f64) {}
+    /// Marks the events that follow (until `side(false)`) as side
+    /// calculations: production's expressions evaluated beside it, which may
+    /// not have executed in production
+    #[inline(always)]
+    fn side(&mut self, _on: bool) {}
     /// Starts a named stage (a pass, a lemma, a rung)
     #[inline(always)]
     fn section(&mut self, _name: &'static str) {}
@@ -308,6 +313,122 @@ fn gamma<T: Trace>(n: usize, t: &mut T) -> Option<(f64, f64)> {
     Some((g, g2))
 }
 
+/// Lemma C, step 3: the square of a finite interval [m_lo, m_hi], split at
+/// zero. Both endpoints are finite here, so min and max see no NaN.
+fn square_interval<T: Trace>(m_lo: f64, m_hi: f64, t: &mut T) -> Option<(f64, f64)> {
+    let straddles = m_lo <= 0. && 0. <= m_hi;
+    t.note("M straddles 0", f64::from(u8::from(straddles)));
+    let (abs_lo, abs_hi) = (abs(t, "|M_lo|", m_lo), abs(t, "|M_hi|", m_hi));
+    let sq_lo = if straddles {
+        0.
+    } else {
+        let near = abs_lo.min(abs_hi);
+        t.op("near endpoint", "min", &[abs_lo, abs_hi], near, None, Some(near));
+        wide(t, "sq_lo", Op::Mul, near, near, Dir::Down)?
+    };
+    t.note("sq_lo", sq_lo);
+    let far = abs_lo.max(abs_hi);
+    t.op("far endpoint", "max", &[abs_lo, abs_hi], far, None, Some(far));
+    let sq_hi = wide(t, "sq_hi", Op::Mul, far, far, Dir::Up)?;
+    Some((sq_lo, sq_hi))
+}
+
+/// Lemma C, steps 5-7: the variance interval from the squared mean
+/// interval and an interval [f_lo, f_hi] holding the sum of rounded squares.
+fn variance_tail<T: Trace>(
+    n: f64,
+    (sq_lo, sq_hi): (f64, f64),
+    (f_lo, f_hi): (f64, f64),
+    t: &mut T,
+) -> Option<(f64, f64)> {
+    // step 5: sum (x - p)^2, the lower numerator clamped before division
+    let nu = wide(t, "nu", Op::Mul, n, ETA, Dir::Up)?;
+    let q = wide(t, "q", Op::Sub, f_lo, nu, Dir::Down)?;
+    t.note("q <= 0", f64::from(u8::from(q <= 0.)));
+    let p_lo = if q <= 0. { 0. } else { wide(t, "P_lo", Op::Div, q, C_HI, Dir::Down)? };
+    t.note("P_lo", p_lo);
+    let f_hi_nu = wide(t, "P_hi: F_hi + nu", Op::Add, f_hi, nu, Dir::Up)?;
+    let p_hi = wide(t, "P_hi", Op::Div, f_hi_nu, C_LO, Dir::Up)?;
+    // step 6
+    let p_lo_n = wide(t, "V_lo: P_lo / n", Op::Div, p_lo, n, Dir::Down)?;
+    let v_lo = wide(t, "V_lo", Op::Sub, p_lo_n, sq_hi, Dir::Down)?;
+    let p_hi_n = wide(t, "V_hi: P_hi / n", Op::Div, p_hi, n, Dir::Up)?;
+    let v_hi = wide(t, "V_hi", Op::Sub, p_hi_n, sq_lo, Dir::Up)?;
+    // step 7: ordered
+    let ordered = v_lo <= v_hi;
+    t.note("V ordered", f64::from(u8::from(ordered)));
+    ordered.then_some((v_lo, v_hi))
+}
+
+/// The cheap Ordinary certificate's inputs: today's serial sums about the
+/// first center c, D of e = fl(x - c) and Q of fl(e * e), verbatim, and the
+/// added serial sum A of |e|. Their bounds come from ORO (2.4) in place of
+/// Sum2's Prop. 4.5 (the cheaper-Ordinary ruling of the proof review).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Naive {
+    pub(super) n: usize,
+    pub(super) d: f64,
+    pub(super) q: f64,
+    pub(super) a: f64,
+}
+
+impl Naive {
+    pub(super) fn finite(&self) -> bool {
+        self.d.is_finite() && self.q.is_finite() && self.a.is_finite()
+    }
+
+    /// The cheap mean bound B and variance interval, in the ruling's
+    /// staging: H, S_bar, r, A1, u S_bar, nu, B; w, SX, M; then
+    /// F_lo = L(Q / U(1 + G)), F_hi = U(Q / H), and Lemma C's steps 3 and
+    /// 5-7 unchanged. Either is None where unavailable: a miss, never a
+    /// reason for Legacy.
+    pub(super) fn bounds<T: Trace>(&self, s: f64, t: &mut T) -> (Option<f64>, Option<(f64, f64)>) {
+        let Some((g, _)) = gamma(self.n, t) else { return (None, None) };
+        t.section("cheap bounds");
+        let n = self.n as f64;
+        // the shared stages
+        let shared = |t: &mut T| -> Option<(f64, f64, f64, f64)> {
+            let h = wide(t, "H", Op::Sub, 1., g, Dir::Down)?;
+            let s_bar = wide(t, "S_bar", Op::Div, self.a, h, Dir::Up)?;
+            let r = wide(t, "r", Op::Mul, g, s_bar, Dir::Up)?;
+            let us = wide(t, "us", Op::Mul, U, s_bar, Dir::Up)?;
+            Some((h, s_bar, r, us))
+        };
+        let Some((h, _s_bar, r, us)) = shared(t) else { return (None, None) };
+        // B: A1 bounds |E| directly, with no 1 - u denominator
+        let mean = |t: &mut T| -> Option<f64> {
+            if !s.is_finite() || s <= 0. {
+                return None;
+            }
+            let abs_d = abs(t, "|D|", self.d);
+            let a1 = wide(t, "A1", Op::Add, abs_d, r, Dir::Up)?;
+            let nu = wide(t, "nu", Op::Mul, n, ETA, Dir::Up)?;
+            let a1_us = wide(t, "B: A1 + us", Op::Add, a1, us, Dir::Up)?;
+            let quotient = wide(t, "B: / s", Op::Div, a1_us, s, Dir::Up)?;
+            let plus = wide(t, "B: + nu", Op::Add, quotient, nu, Dir::Up)?;
+            wide(t, "B", Op::Div, plus, n, Dir::Up)
+        };
+        let bound = mean(t);
+        t.section("cheap variance");
+        let variance = |t: &mut T| -> Option<(f64, f64)> {
+            let one_minus_u = wide(t, "w: 1 - u", Op::Sub, 1., U, Dir::Down)?;
+            let w = wide(t, "w", Op::Div, us, one_minus_u, Dir::Up)?;
+            let lo = wide(t, "SX_lo: D - r", Op::Sub, self.d, r, Dir::Down)?;
+            let sx_lo = wide(t, "SX_lo", Op::Sub, lo, w, Dir::Down)?;
+            let hi = wide(t, "SX_hi: D + r", Op::Add, self.d, r, Dir::Up)?;
+            let sx_hi = wide(t, "SX_hi", Op::Add, hi, w, Dir::Up)?;
+            let m_lo = wide(t, "M_lo", Op::Div, sx_lo, n, Dir::Down)?;
+            let m_hi = wide(t, "M_hi", Op::Div, sx_hi, n, Dir::Up)?;
+            let squared = square_interval(m_lo, m_hi, t)?;
+            let one_plus_g = wide(t, "F_lo: 1 + G", Op::Add, 1., g, Dir::Up)?;
+            let f_lo = wide(t, "F_lo", Op::Div, self.q, one_plus_g, Dir::Down)?;
+            let f_hi = wide(t, "F_hi", Op::Div, self.q, h, Dir::Up)?;
+            variance_tail(n, squared, (f_lo, f_hi), t)
+        };
+        (bound, variance(t))
+    }
+}
+
 impl Moments {
     /// Lemma 0': a finite result proves that no operation in its pass overflowed.
     pub(super) fn finite(&self) -> bool {
@@ -379,44 +500,13 @@ impl Moments {
         let sx_hi = wide(t, "SX_hi", Op::Add, hi, w, Dir::Up)?;
         let m_lo = wide(t, "M_lo", Op::Div, sx_lo, n, Dir::Down)?;
         let m_hi = wide(t, "M_hi", Op::Div, sx_hi, n, Dir::Up)?;
-        // step 3: its square, split at zero; both endpoints are finite here,
-        // so min and max see no NaN
-        let straddles = m_lo <= 0. && 0. <= m_hi;
-        t.note("M straddles 0", f64::from(u8::from(straddles)));
-        let (abs_lo, abs_hi) = (abs(t, "|M_lo|", m_lo), abs(t, "|M_hi|", m_hi));
-        let sq_lo = if straddles {
-            0.
-        } else {
-            let near = abs_lo.min(abs_hi);
-            t.op("near endpoint", "min", &[abs_lo, abs_hi], near, None, Some(near));
-            wide(t, "sq_lo", Op::Mul, near, near, Dir::Down)?
-        };
-        t.note("sq_lo", sq_lo);
-        let far = abs_lo.max(abs_hi);
-        t.op("far endpoint", "max", &[abs_lo, abs_hi], far, None, Some(far));
-        let sq_hi = wide(t, "sq_hi", Op::Mul, far, far, Dir::Up)?;
+        let (sq_lo, sq_hi) = square_interval(m_lo, m_hi, t)?;
         // step 4: the sum of rounded squares
         let u_g2 = wide(t, "rho: u + gamma2", Op::Add, U, g2, Dir::Up)?;
         let rho = wide(t, "rho", Op::Mul, u_g2, f_bar, Dir::Up)?;
         let f_lo = wide(t, "F_lo", Op::Sub, self.res2, rho, Dir::Down)?;
         let f_hi = wide(t, "F_hi", Op::Add, self.res2, rho, Dir::Up)?;
-        // step 5: sum (x - p)^2, the lower numerator clamped before division
-        let nu = wide(t, "nu", Op::Mul, n, ETA, Dir::Up)?;
-        let q = wide(t, "q", Op::Sub, f_lo, nu, Dir::Down)?;
-        t.note("q <= 0", f64::from(u8::from(q <= 0.)));
-        let p_lo = if q <= 0. { 0. } else { wide(t, "P_lo", Op::Div, q, C_HI, Dir::Down)? };
-        t.note("P_lo", p_lo);
-        let f_hi_nu = wide(t, "P_hi: F_hi + nu", Op::Add, f_hi, nu, Dir::Up)?;
-        let p_hi = wide(t, "P_hi", Op::Div, f_hi_nu, C_LO, Dir::Up)?;
-        // step 6
-        let p_lo_n = wide(t, "V_lo: P_lo / n", Op::Div, p_lo, n, Dir::Down)?;
-        let v_lo = wide(t, "V_lo", Op::Sub, p_lo_n, sq_hi, Dir::Down)?;
-        let p_hi_n = wide(t, "V_hi: P_hi / n", Op::Div, p_hi, n, Dir::Up)?;
-        let v_hi = wide(t, "V_hi", Op::Sub, p_hi_n, sq_lo, Dir::Up)?;
-        // step 7: ordered
-        let ordered = v_lo <= v_hi;
-        t.note("V ordered", f64::from(u8::from(ordered)));
-        ordered.then_some((v_lo, v_hi))
+        variance_tail(n, (sq_lo, sq_hi), (f_lo, f_hi), t)
     }
 
     /// Lemma D: a bound on |mean fl(fl(g - d) / s)| for this pass about an
@@ -490,20 +580,42 @@ fn certified<T: Trace>(sigma: f64, interval: Option<(f64, f64)>, tau: f64, t: &m
     ok
 }
 
+/// The row counts for which Ordinary is first tested from today's naive
+/// sums (the cheaper-Ordinary ruling of the proof review): from 2 rows to
+/// 180,143,968, inclusive, an attainable range. Above it the cheap variance
+/// test can't pass (it fails for every n >= 180,143,977), so pass 2 gathers
+/// the compensated sums at once.
+pub(crate) const CHEAP_ROWS: std::ops::RangeInclusive<usize> = 2..=180_143_968;
+
+/// Whether this build tests Ordinary from the naive sums first. The
+/// `audited-ordinary` build feature selects the single-stage ladder, for
+/// comparison until one is chosen.
+pub(crate) const CHEAP_FIRST: bool = cfg!(not(feature = "audited-ordinary"));
+
 /// Which checks a native test forces to fail, and its target: the ladder's
 /// test hooks. A fit always uses `Controls::default()`.
 #[derive(Clone, Copy)]
 pub(crate) struct Controls {
     pub(crate) tau: f64,
     pub(crate) fail: Fail,
+    /// Test Ordinary from the naive sums first (CHEAP_FIRST in a fit)
+    pub(crate) cheap: bool,
 }
 impl Default for Controls {
     fn default() -> Self {
-        Controls { tau: TAU, fail: Fail::default() }
+        Controls { tau: TAU, fail: Fail::default(), cheap: CHEAP_FIRST }
+    }
+}
+impl Controls {
+    /// Whether pass 2 gathers only the naive sums for a cheap first test.
+    pub(super) fn cheap_first(&self, n: usize) -> bool {
+        self.cheap && CHEAP_ROWS.contains(&n)
     }
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Fail {
+    /// The cheap Ordinary test
+    pub(crate) cheap: bool,
     pub(crate) ordinary: bool,
     pub(crate) rescaled: bool,
     pub(crate) anchored: bool,
@@ -519,7 +631,15 @@ pub(super) struct FirstPass {
     pub(super) scale: f64,
     /// Today's naive sum of e, divided by n
     pub(super) residual_mean: f64,
-    pub(super) moments: Moments,
+    pub(super) stage: Stage,
+}
+
+/// What pass 2 gathered beside today's sums.
+pub(super) enum Stage {
+    /// Only the naive sum of |e|, for the cheap first test
+    Cheap(Naive),
+    /// The compensated sums, for the audited ladder at once
+    Compensated(Moments),
 }
 
 /// A route and its standardization.
@@ -527,6 +647,8 @@ pub(super) struct Selected {
     pub(super) route: Route,
     pub(super) centering: Centering,
     pub(super) uncertified: Option<Uncertified>,
+    /// Certified Ordinary by the cheap first test
+    pub(super) cheap: bool,
 }
 
 impl<D: Design> Fit<'_, D> {
@@ -541,6 +663,28 @@ impl<D: Design> Fit<'_, D> {
             acc.add(e, t)
         });
         acc.moments(self.n_fit, t)
+    }
+
+    /// The compensated sums about the first center, reread after a cheap
+    /// miss in the same fitted-row order: Sum2(e) and Sum2(f), with the saved
+    /// naive totals of |e| and f, which are the same operations.
+    fn reread<C: Col, T: Trace>(&self, c: &C, first: &FirstPass, naive: &Naive, t: &mut T) -> Moments {
+        let point = first.center;
+        let (mut e_sum, mut f_sum) = (Sum2::default(), Sum2::default());
+        self.for_each_fitted(c, |v| {
+            let e = v - point;
+            let f = e * e;
+            if t.traced() {
+                t.op("e", "sub", &[v, point], e, None, Some(e));
+                t.op("f", "mul", &[e, e], f, None, Some(f));
+            }
+            e_sum.add("sum2 e", e, t);
+            f_sum.add("sum2 f", f, t);
+        });
+        t.section("accumulators");
+        let res = e_sum.result("res", t);
+        let res2 = f_sum.result("res2", t);
+        Moments { n: self.n_fit, res, res2, abs: naive.a, squares: naive.q }
     }
 
     /// The selection ladder for a used column of a supported fit
@@ -582,15 +726,36 @@ impl<D: Design> Fit<'_, D> {
             t.note("bound <= tau", f64::from(u8::from(ok)));
             ok
         };
-        let legacy = |why| Selected { route: Route::Legacy, centering: main, uncertified: Some(why) };
-        let m = &first.moments;
+        let legacy = |why| Selected { route: Route::Legacy, centering: main, uncertified: Some(why), cheap: false };
+        let p111 = material_center_error(first.center, first.scale, first.residual_mean);
+        let reread;
+        let (m, cheap_missed) = match &first.stage {
+            Stage::Compensated(m) => (m, false),
+            Stage::Cheap(naive) => {
+                // the cheap first test: Ordinary from today's sums
+                t.section("cheap ordinary");
+                for (name, v) in [("D", naive.d), ("Q", naive.q), ("A", naive.a)] {
+                    t.note(name, v);
+                }
+                t.note("P111", f64::from(u8::from(p111)));
+                if !p111 && !fail.cheap && naive.finite() {
+                    let (bound, interval) = naive.bounds(first.scale, t);
+                    t.section("cheap ordinary");
+                    if within(bound, t) && certified(first.scale, interval, tau, t) {
+                        return Selected { route: Route::Ordinary, centering: main, uncertified: None, cheap: true };
+                    }
+                }
+                t.section("reread");
+                reread = self.reread(c, first, naive, t);
+                (&reread, true)
+            }
+        };
         t.section("ladder");
         t.note("added accumulators finite", f64::from(u8::from(m.finite())));
         if !m.finite() || fail.sums {
             return legacy(Uncertified::Sums);
         }
         let interval = m.variance(t);
-        let p111 = material_center_error(first.center, first.scale, first.residual_mean);
         t.section("ladder");
         t.note("P111", f64::from(u8::from(p111)));
         if !p111 {
@@ -598,8 +763,13 @@ impl<D: Design> Fit<'_, D> {
             t.section("ordinary");
             let s = first.scale;
             let bound = m.mean_bound(s, t);
-            if !fail.ordinary && within(bound, t) && certified(s, interval, tau, t) {
-                return Selected { route: Route::Ordinary, centering: main, uncertified: None };
+            let ordinary = !fail.ordinary && within(bound, t) && certified(s, interval, tau, t);
+            if cheap_missed {
+                // the cheap test declined: record whether the audited test agrees
+                t.note("cheap miss, audited Ordinary", f64::from(u8::from(ordinary)));
+            }
+            if ordinary {
+                return Selected { route: Route::Ordinary, centering: main, uncertified: None, cheap: false };
             }
             t.section("rescaled");
             let mean2 = rn(t, "res2 / n", Op::Div, m.res2, m.nf());
@@ -610,7 +780,7 @@ impl<D: Design> Fit<'_, D> {
             let bound = m.mean_bound(rescaled, t);
             if !fail.rescaled && within(bound, t) && certified(rescaled, interval, tau, t) {
                 let centering = Centering::plain(first.center, rescaled);
-                return Selected { route: Route::Rescaled, centering, uncertified: None };
+                return Selected { route: Route::Rescaled, centering, uncertified: None, cheap: false };
             }
         }
         // res is a valid Sum2 result here (Lemma 0'), so the anchor is too
@@ -632,12 +802,12 @@ impl<D: Design> Fit<'_, D> {
             let centering = Centering { center: anchor, offset: d, scale: s, anchored: true };
             let bound = pass.anchored_mean_bound(d, s, t);
             if !failed && within(bound, t) && certified(s, pass.variance(t), tau, t) {
-                return Selected { route, centering, uncertified: None };
+                return Selected { route, centering, uncertified: None, cheap: false };
             }
             if route == Route::Reanchored {
                 // the weakened contract: a usable, finite, uncertified
                 // representation, warned
-                return Selected { route: Route::AnchoredWarned, centering, uncertified: None };
+                return Selected { route: Route::AnchoredWarned, centering, uncertified: None, cheap: false };
             }
             t.section("anchor");
             anchor = rn(t, "a2", Op::Add, anchor, d);
@@ -649,3 +819,7 @@ impl<D: Design> Fit<'_, D> {
 #[cfg(test)]
 #[path = "centering_trace.rs"]
 pub(crate) mod trace;
+
+#[cfg(test)]
+#[path = "centering_tests.rs"]
+mod tests;

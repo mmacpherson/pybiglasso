@@ -1,0 +1,220 @@
+//! The selection ladder's native tests: helper endpoints, the cheap first
+//! test's dispatch and misses, and the variance fixture at both targets.
+//! Expected values are derived here by hand or exactly (Fraction, through
+//! the embedded interpreter), never from the solver's own output.
+
+use super::*;
+use ndarray::{Array2, ShapeBuilder};
+
+/// Records the stages and notes a selection passes through; no per-row events.
+#[derive(Default)]
+struct Stages {
+    sections: Vec<&'static str>,
+    notes: Vec<(&'static str, f64)>,
+}
+impl Trace for Stages {
+    fn note(&mut self, name: &'static str, value: f64) {
+        self.notes.push((name, value));
+    }
+    fn section(&mut self, name: &'static str) {
+        self.sections.push(name);
+    }
+}
+impl Stages {
+    fn note(&self, name: &str) -> Option<f64> {
+        self.notes.iter().rev().find(|(n, _)| *n == name).map(|&(_, v)| v)
+    }
+    fn reread(&self) -> bool {
+        self.sections.contains(&"reread")
+    }
+}
+
+/// Column `values`, standardized as a supported default fit would.
+fn standardize(values: &[f64], controls: &Controls) -> (Route, Centering, bool, Stages) {
+    let n = values.len();
+    let a = Array2::from_shape_vec((n, 1).f(), values.to_vec()).unwrap();
+    let x = ContigX::<_, true> { x: a.view() };
+    let pf = [1.0];
+    let params = Params {
+        family: Family::Gaussian,
+        alpha: 1.0,
+        lambdas: None,
+        nlambda: 1,
+        eps: 1e-7,
+        lambda_min: 0.01,
+        lambda_log_scale: true,
+        penalty_factor: &pf,
+        dfmax: 1,
+        max_iter: 1,
+        stop_on_saturation: false,
+        r_compatible: false,
+        ybar: 0.0,
+        null_deviance: 1.0,
+        on_lambda: None,
+    };
+    let y = vec![0.0; n];
+    let fit = Fit { x: &x, y: &y, params: &params, mask: None, rows: None, n_fit: n };
+    let mut stages = Stages::default();
+    let s = fit.standardize_column(&x.col(0), Some(controls), &mut stages);
+    (s.route, s.centering, s.cheap, stages)
+}
+
+/// Main's center and scale of a column with no #111 correction: a serial
+/// sum, its mean, and the RMS about it.
+fn main_plain(values: &[f64]) -> (f64, f64) {
+    let n = values.len() as f64;
+    let mut total = 0.0;
+    values.iter().for_each(|&v| total += v);
+    let center = total / n;
+    let mut squares = 0.0;
+    values.iter().for_each(|&v| squares += (v - center) * (v - center));
+    (center, (squares / n).sqrt())
+}
+
+fn normal_column(n: usize, seed: u64) -> Vec<f64> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            // a sum of uniforms: roughly normal, and plain to reproduce
+            (0..4)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+                })
+                .sum::<f64>()
+        })
+        .collect()
+}
+
+#[test]
+fn squaring_an_interval_that_touches_zero() {
+    // Lemma C, step 3: an interval touching zero squares to [0, up(far^2)];
+    // 3^2 and 5^2 are exact, so their upward steps are next_up of each;
+    // [0, 0] squares to 0, widened to the smallest subnormal.
+    let tiny = f64::from_bits(1);
+    let cases = [
+        ((0.0, 3.0), (0.0, 9f64.next_up())),
+        ((-5.0, 0.0), (0.0, 25f64.next_up())),
+        ((0.0, 0.0), (0.0, tiny)),
+        ((-0.0, 3.0), (0.0, 9f64.next_up())),
+        ((-5.0, -0.0), (0.0, 25f64.next_up())),
+        ((-0.0, 0.0), (0.0, tiny)),
+        ((-0.0, -0.0), (0.0, tiny)),
+        // not touching: the nearer endpoint squares down, the farther up
+        ((2.0, 3.0), (4f64.next_down(), 9f64.next_up())),
+        ((-3.0, -2.0), (4f64.next_down(), 9f64.next_up())),
+        // a square that underflows to 0 widens down to -tiny, still a lower bound
+        ((2f64.powi(-600), 1.0), ((0f64).next_down(), 1f64.next_up())),
+    ];
+    for ((lo, hi), (sq_lo, sq_hi)) in cases {
+        let got = super::square_interval(lo, hi, &mut NoTrace).unwrap();
+        assert_eq!((got.0.to_bits(), got.1.to_bits()), (sq_lo.to_bits(), sq_hi.to_bits()), "[{lo}, {hi}]");
+    }
+}
+
+#[test]
+fn cheap_first_dispatch_endpoints() {
+    // endpoint-only: no column of these sizes is allocated
+    let cheap = Controls { cheap: true, ..Controls::default() };
+    for (n, first) in [(0, false), (1, false), (2, true), (180_143_968, true), (180_143_969, false), (1 << 50, false)] {
+        assert_eq!(cheap.cheap_first(n), first, "{n}");
+    }
+    let audited = Controls { cheap: false, ..Controls::default() };
+    assert!(!audited.cheap_first(2) && !audited.cheap_first(1000));
+}
+
+#[test]
+fn a_cheap_miss_retries_the_audited_ordinary_test_and_keeps_mains_scale() {
+    let values = normal_column(500, 7);
+    let (center, scale) = main_plain(&values);
+    let cheap = Controls { cheap: true, ..Controls::default() };
+    let (route, k, by_cheap, stages) = standardize(&values, &cheap);
+    assert_eq!((route, by_cheap, stages.reread()), (Route::Ordinary, true, false));
+    assert_eq!((k.center.to_bits(), k.scale.to_bits()), (center.to_bits(), scale.to_bits()));
+    let mut missed = cheap;
+    missed.fail.cheap = true;
+    let (route, k, by_cheap, stages) = standardize(&values, &missed);
+    assert_eq!((route, by_cheap, stages.reread()), (Route::Ordinary, false, true));
+    assert_eq!(stages.note("cheap miss, audited Ordinary"), Some(1.0));
+    assert_eq!((k.center.to_bits(), k.scale.to_bits(), k.anchored), (center.to_bits(), scale.to_bits(), false));
+    // the audited ladder alone reaches the same route and bits
+    let audited = Controls { cheap: false, ..Controls::default() };
+    let (route, k, by_cheap, stages) = standardize(&values, &audited);
+    assert_eq!((route, by_cheap, stages.reread()), (Route::Ordinary, false, false));
+    assert_eq!((k.center.to_bits(), k.scale.to_bits()), (center.to_bits(), scale.to_bits()));
+}
+
+#[test]
+fn a_cheap_miss_after_p111_bypasses_both_ordinary_tests() {
+    // 2^50 and 2^50 + 2: the prefix sums drop each +2, so the first
+    // center is 2^50 and P111 holds; the compensated sum is exact, so the
+    // anchor is 2^50 + 1, offset 0, scale 1.
+    let values: Vec<f64> = (0..64).map(|i| 2f64.powi(50) + 2.0 * (i % 2) as f64).collect();
+    let (route, k, by_cheap, stages) = standardize(&values, &Controls { cheap: true, ..Controls::default() });
+    assert_eq!((route, by_cheap, stages.reread()), (Route::Anchored, false, true));
+    assert_eq!(stages.note("cheap miss, audited Ordinary"), None);
+    assert!(!stages.sections.contains(&"ordinary") && !stages.sections.contains(&"rescaled"));
+    assert_eq!((k.center, k.offset, k.scale), (2f64.powi(50) + 1.0, 0.0, 1.0));
+}
+
+/// The variance fixture: 2^27, -2^27, then a million pairs +-1.99. Every
+/// prefix of pairs sums to exactly 0, so the first center is 0 and e = x.
+fn variance_fixture() -> Vec<f64> {
+    let mut values = vec![2f64.powi(27), -(2f64.powi(27))];
+    values.extend((0..2_000_000).map(|i| if i % 2 == 0 { 1.99 } else { -1.99 }));
+    values
+}
+
+#[cfg(feature = "python")]
+fn squared_scale_error(scale: f64) -> f64 {
+    use pyo3::{prelude::*, types::PyModule};
+    // |s^2 / var - 1| exactly, as a float for the assertion's message;
+    // `within` below compares exactly
+    Python::initialize();
+    Python::attach(|py| {
+        let code = c"from fractions import Fraction as F\n\
+def error(s):\n    b = F(1.99)\n    var = (2 * F(2**27) ** 2 + 2_000_000 * b * b) / 2_000_002\n    return float(abs(F(s) ** 2 / var - 1))\n\
+def within(s, tau):\n    b = F(1.99)\n    var = (2 * F(2**27) ** 2 + 2_000_000 * b * b) / 2_000_002\n    return abs(F(s) ** 2 / var - 1) <= 2 * F(tau)\n";
+        let module = PyModule::from_code(py, code, c"variance_fixture", c"variance_fixture").unwrap();
+        module.getattr("error").unwrap().call1((scale,)).unwrap().extract().unwrap()
+    })
+}
+
+#[cfg(feature = "python")]
+fn within_target(scale: f64, tau: f64) -> bool {
+    use pyo3::{prelude::*, types::PyModule};
+    Python::initialize();
+    Python::attach(|py| {
+        let code = c"from fractions import Fraction as F\n\
+def within(s, tau):\n    b = F(1.99)\n    var = (2 * F(2**27) ** 2 + 2_000_000 * b * b) / 2_000_002\n    return abs(F(s) ** 2 / var - 1) <= 2 * F(tau)\n";
+        let module = PyModule::from_code(py, code, c"variance_target", c"variance_target").unwrap();
+        module.getattr("within").unwrap().call1((scale, tau)).unwrap().extract().unwrap()
+    })
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn the_variance_fixture_at_the_product_and_test_targets() {
+    let values = variance_fixture();
+    let (_, today) = main_plain(&values);
+    // main's scale absorbs every 1.99^2 into a square sum near 2^55: outside
+    // the test target, inside the product one
+    assert!(!within_target(today, 1e-10) && within_target(today, 1e-8), "{}", squared_scale_error(today));
+    for cheap in [true, false] {
+        let controls = Controls { cheap, ..Controls::default() };
+        let (route, k, by_cheap, stages) = standardize(&values, &controls);
+        assert_eq!((route, by_cheap, stages.reread()), (Route::Ordinary, cheap, false));
+        assert_eq!(k.scale.to_bits(), today.to_bits());
+        let test = Controls { tau: 1e-10, cheap, ..Controls::default() };
+        let (route, k, by_cheap, stages) = standardize(&values, &test);
+        assert_eq!((route, by_cheap, stages.reread()), (Route::Rescaled, false, cheap));
+        if cheap {
+            // the cheap test missed, and the audited Ordinary test declines too
+            assert_eq!(stages.note("cheap miss, audited Ordinary"), Some(0.0));
+        }
+        assert!(within_target(k.scale, 1e-10), "{}", squared_scale_error(k.scale));
+        assert_eq!((k.center, k.offset, k.anchored), (0.0, 0.0, false));
+    }
+}
