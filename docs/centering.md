@@ -178,6 +178,17 @@ A column's standardization is chosen in this order:
    keeps main's standardization from step 1. The fit warns that it is
    standardized without certified centering, and gives which reason applies.
 
+**The two Ordinary tests.** The cheap test and the compensated retry are
+separately sufficient certificates. A miss on the first always runs the
+second before any other route is tried. So every column the compensated
+ladder alone would certify Ordinary is still Ordinary, with the same
+bits, which the native tests check over generated columns. Going straight
+from a cheap miss to Rescaled would not keep that: alternating ±1.1 over
+10^8 rows would change its recorded scale. The converse isn't proved: a
+column the cheap test certifies might, in principle, fail one of the
+compensated test's finite-intermediate or endpoint checks. Its
+certificate doesn't depend on that, and the two targets hold either way.
+
 Kernels treat an anchored column as anchored everywhere:
 - Gaussian scores and residual updates, and binomial moments and shifts,
   use ((x − a) − d) / s;

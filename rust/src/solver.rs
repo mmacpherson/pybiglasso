@@ -306,7 +306,7 @@ impl<D: Design> Fit<'_, D> {
         // r_compatible keeps R's arithmetic. The floating-point decision is
         // made once for the whole fit, on every worker.
         let supported =
-            !self.params.r_compatible && self.n_fit <= centering::N_MAX && gaussian_bound::pool_arithmetic_ok();
+            !self.params.r_compatible && centering::in_domain(self.n_fit) && gaussian_bound::pool_arithmetic_ok();
         // native tests can force main's path in a supported environment
         #[cfg(test)]
         let supported = supported && std::env::var_os("PYBIGLASSO_TEST_UNSUPPORTED").is_none();

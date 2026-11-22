@@ -11,9 +11,6 @@ serde-wasm-bindgen = { version = "0.6", optional = true }
 wasm-bindgen = { version = "=0.2.129", optional = true }
 
 [features]
-# The single-stage Ordinary certificate, for comparison with the default
-# two-stage one; not a user option.
-audited-ordinary = []
 default = ["python"]
 python = ["dep:numpy", "dep:pyo3"]
 wasm = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]

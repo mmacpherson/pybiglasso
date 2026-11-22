@@ -561,8 +561,9 @@ with a comment beginning "Differs from R biglasso".
      too close to the cutoff), it keeps the standardization it used before
      these certificates existed, and warns.
 
-  Which columns are used, and which inputs are rejected, are decided as
-  before. The certificates assume the default floating-point environment
+  The check first uses the column's ordinary sums, and rereads the column
+  for compensated sums only when that is inconclusive. Which columns are
+  used, and which inputs are rejected, are decided as before. The certificates assume the default floating-point environment
   (round to nearest, subnormals kept), checked on every thread; otherwise a
   fit proceeds without them. [docs/centering.md](docs/centering.md) gives
   the arithmetic. `r_compatible=True` keeps R's center and scale.

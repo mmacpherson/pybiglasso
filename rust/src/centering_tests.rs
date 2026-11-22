@@ -115,6 +115,12 @@ fn squaring_an_interval_that_touches_zero() {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
+fn row_count_domain_endpoints() {
+    assert!(super::in_domain(1 << 50) && !super::in_domain((1 << 50) + 1));
+}
+
+#[test]
 fn cheap_first_dispatch_endpoints() {
     // endpoint-only: no column of these sizes is allocated
     let cheap = Controls { cheap: true, ..Controls::default() };
@@ -272,4 +278,116 @@ fn audited_ordinary_implies_the_same_two_stage_bits() {
         assert_eq!((two.center.to_bits(), two.scale.to_bits()), (k.center.to_bits(), k.scale.to_bits()));
     }
     assert!(ordinary > 1000, "too few Ordinary columns generated: {ordinary}");
+}
+
+/// A column computed row by row, so long columns need no storage.
+struct Generated<F>(usize, F);
+impl<F: Fn(usize) -> f64 + Sync> Col for Generated<F> {
+    fn n(&self) -> usize {
+        self.0
+    }
+    fn at(&self, i: usize) -> f64 {
+        (self.1)(i)
+    }
+}
+impl<F: Fn(usize) -> f64 + Sync> Design for Generated<F> {
+    type C<'b>
+        = &'b Self
+    where
+        Self: 'b;
+    fn col(&self, _: usize) -> &Self {
+        self
+    }
+    fn ncol(&self) -> usize {
+        1
+    }
+    fn nrow(&self) -> usize {
+        self.0
+    }
+}
+impl<C: Col> Col for &C {
+    fn n(&self) -> usize {
+        (**self).n()
+    }
+    fn at(&self, i: usize) -> f64 {
+        (**self).at(i)
+    }
+}
+
+/// A generated column's rows.
+type RowValues = Box<dyn Fn(usize) -> f64 + Sync>;
+
+/// 0x1.<mantissa>p<exponent>, for a normal binary64 value.
+fn hex(mantissa: u64, exponent: i32) -> f64 {
+    f64::from_bits((((1023 + exponent) as u64) << 52) | mantissa)
+}
+
+fn standardize_generated<F: Fn(usize) -> f64 + Sync>(
+    x: &Generated<F>,
+    controls: &Controls,
+) -> (ColumnStandardization, Stages) {
+    let pf = [1.0];
+    let params = Params {
+        family: Family::Gaussian,
+        alpha: 1.0,
+        lambdas: None,
+        nlambda: 1,
+        eps: 1e-7,
+        lambda_min: 0.01,
+        lambda_log_scale: true,
+        penalty_factor: &pf,
+        dfmax: 1,
+        max_iter: 1,
+        stop_on_saturation: false,
+        r_compatible: false,
+        ybar: 0.0,
+        null_deviance: 1.0,
+        on_lambda: None,
+    };
+    let fit = Fit { x, y: &[], params: &params, mask: None, rows: None, n_fit: x.0 };
+    let mut stages = Stages::default();
+    let s = fit.standardize_column(&x.col(0), Some(controls), &mut stages);
+    (s, stages)
+}
+
+#[test]
+fn a_cheap_miss_keeps_the_audited_ordinary_route_and_bits() {
+    // The proof review's two inputs, where going straight from a cheap miss
+    // to Rescaled would change a fit: 10^8 alternating +-1.1 would take the
+    // compensated scale 0x1.199999999999ap+0 in place of main's; 2 * 10^8
+    // rows (+a, -a, then alternating +-b) would take Legacy, its compensated
+    // scale being below the cutoff. The audited Ordinary test accepts main's
+    // scale, whose bits the review gives: after a cheap miss in the first,
+    // and directly in the second, which is above the cheap range.
+    let a = hex(0x47ae1440ac1e6, -7);
+    let b = hex(0x4000000000000, -33);
+    let cases: [(Generated<RowValues>, f64); 2] = [
+        (Generated(100_000_000, Box::new(|i| if i % 2 == 0 { 1.1 } else { -1.1 })), hex(0x19999994bdd48, 0)),
+        (
+            Generated(
+                200_000_000,
+                Box::new(move |i| match i {
+                    0 => a,
+                    1 => -a,
+                    _ if i % 2 == 0 => b,
+                    _ => -b,
+                }),
+            ),
+            hex(0x0c6f7a18b8d0c, -20),
+        ),
+    ];
+    for (x, scale) in &cases {
+        let (s, stages) = standardize_generated(x, &Controls::default());
+        assert_eq!((s.route, s.cheap, s.uncertified), (Route::Ordinary, false, None));
+        assert_eq!((s.centering.scale.to_bits(), s.main.scale.to_bits()), (scale.to_bits(), scale.to_bits()));
+        if x.0 <= *CHEAP_ROWS.end() {
+            // the cheap test misses, and the audited retry accepts
+            assert!(stages.reread());
+            assert_eq!(stages.note("cheap miss, audited Ordinary"), Some(1.0));
+        } else {
+            // above the cheap range pass 2 is compensated: no cheap test
+            assert_eq!(stages.note("cheap first"), Some(0.0));
+            assert!(!stages.reread());
+        }
+    }
 }

@@ -239,3 +239,29 @@ test("a finite held-out prediction with an overflowing squared residual scores a
     }
   } finally { d.free(); }
 });
+
+test("certified centering: anchored columns, and Legacy warnings with their reasons", () => {
+  // Fixture (b): six rows of 2^33, four of 2^33 + 2^-19. Main's scale
+  // (1.206313194339134e-6, from its own arithmetic) is above the cutoff,
+  // but the repaired scales are not, so the column keeps main's
+  // standardization with both warnings. A column near 2^54 in steps of 4
+  // has no float64 mean and is anchored, without a warning.
+  const spread = [2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, ...Array(4).fill(2 ** 33 + 2 ** -19)];
+  // steps averaging 6: the mean 2^54 + 6 lies between float64 values
+  const far = [0, 4, 8, 12, 0, 4, 8, 12, 0, 12].map((k) => 2 ** 54 + k);
+  const y = Float64Array.from(spread, (_, i) => i % 2);
+  for (const family of ["gaussian", "binomial"]) {
+    const d = new Dataset(spread.length, 2);
+    try {
+      d.write_column(0, 0, Float64Array.from(spread));
+      d.write_column(1, 0, Float64Array.from(far));
+      d.write_response(0, y);
+      const fit = d.fit({ family, alpha: 1, nlambda: 3 });
+      assert.equal(fit.scale[0], 1.206313194339134e-6);
+      assert.deepEqual(fit.anchored, [false, true]);
+      assert(fit.warnings.some((w) => w.startsWith("Feature 1 is standardized without the certified centering, because its spread is too close")), fit.warnings);
+      assert(fit.warnings.some((w) => w.startsWith("Feature 1 is too far from zero")), fit.warnings);
+      assert(!fit.warnings.some((w) => w.startsWith("Feature 2")), fit.warnings);
+    } finally { d.free(); }
+  }
+});

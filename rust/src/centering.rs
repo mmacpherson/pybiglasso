@@ -29,7 +29,13 @@ const C_LO: f64 = 1. - 2. * f64::EPSILON;
 pub(crate) const TAU: f64 = 1e-8;
 /// The model's domain ("Floating-point model"): a fit with more rows than
 /// this is fit as main fits it, unchecked.
-pub(crate) const N_MAX: usize = 1 << 50;
+pub(crate) const N_MAX: u64 = 1 << 50;
+
+/// Whether a fit's row count is in the model's domain, decided on the
+/// integer before any conversion.
+pub(crate) fn in_domain(n_fit: usize) -> bool {
+    n_fit as u64 <= N_MAX
+}
 
 /// A binary64 operation, rounded to nearest.
 #[derive(Clone, Copy)]
@@ -587,23 +593,19 @@ fn certified<T: Trace>(sigma: f64, interval: Option<(f64, f64)>, tau: f64, t: &m
 /// the compensated sums at once.
 pub(crate) const CHEAP_ROWS: std::ops::RangeInclusive<usize> = 2..=180_143_968;
 
-/// Whether this build tests Ordinary from the naive sums first. The
-/// `audited-ordinary` build feature selects the single-stage ladder, for
-/// comparison until one is chosen.
-pub(crate) const CHEAP_FIRST: bool = cfg!(not(feature = "audited-ordinary"));
-
 /// Which checks a native test forces to fail, and its target: the ladder's
 /// test hooks. A fit always uses `Controls::default()`.
 #[derive(Clone, Copy)]
 pub(crate) struct Controls {
     pub(crate) tau: f64,
     pub(crate) fail: Fail,
-    /// Test Ordinary from the naive sums first (CHEAP_FIRST in a fit)
+    /// Test Ordinary from the naive sums first, as every fit does; native
+    /// tests turn it off to run the compensated ladder alone
     pub(crate) cheap: bool,
 }
 impl Default for Controls {
     fn default() -> Self {
-        Controls { tau: TAU, fail: Fail::default(), cheap: CHEAP_FIRST }
+        Controls { tau: TAU, fail: Fail::default(), cheap: true }
     }
 }
 impl Controls {
