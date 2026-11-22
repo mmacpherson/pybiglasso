@@ -398,20 +398,25 @@ def _validate_args(
 
 
 def _inconclusive(bound, low, high, mean_ok, variance_ok):
-    """Which of an uncertified anchored column's checks failed, in words."""
+    """Which of an uncertified anchored column's checks failed, in words.
+
+    Bounds and interval endpoints print as their stored binary64 values, in
+    the shortest form that reads back to the same value (repr), never
+    rounded inward.
+    """
     reasons = []
     if not mean_ok:
         reasons.append(
             "its standardized mean couldn't be bounded"
             if math.isnan(bound)
-            else f"its standardized mean is bounded only by {bound:.3e}"
+            else f"its standardized mean is bounded only by {bound!r} (the stored bound)"
         )
     if not variance_ok:
         reasons.append(
             "its variance couldn't be enclosed"
             if math.isnan(low)
             else "its scale isn't certified against its variance interval "
-            f"[{low:.6e}, {high:.6e}]"
+            f"[{low!r}, {high!r}] (the stored endpoints)"
         )
     return ", and ".join(reasons) or "a test forced the check to fail"
 

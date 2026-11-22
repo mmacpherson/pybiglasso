@@ -190,6 +190,38 @@ pub(crate) struct Inconclusive {
     pub(crate) forced: bool,
 }
 
+impl Inconclusive {
+    /// Which checks failed, in words, for the warning. Bounds and interval
+    /// endpoints print as their stored binary64 values, in the shortest form
+    /// that reads back to the same value, never rounded inward.
+    // Used by the browser binding, which native tests don't build.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    pub(crate) fn describe(&self) -> String {
+        let mut reasons = vec![];
+        if !self.mean_certified {
+            reasons.push(if self.mean_bound.is_nan() {
+                "its standardized mean couldn't be bounded".to_string()
+            } else {
+                format!("its standardized mean is bounded only by {:e} (the stored bound)", self.mean_bound)
+            });
+        }
+        if !self.variance_certified {
+            reasons.push(if self.variance.0.is_nan() {
+                "its variance couldn't be enclosed".to_string()
+            } else {
+                format!(
+                    "its scale isn't certified against its variance interval [{:e}, {:e}] (the stored endpoints)",
+                    self.variance.0, self.variance.1
+                )
+            });
+        }
+        if reasons.is_empty() {
+            reasons.push("a test forced the check to fail".to_string());
+        }
+        reasons.join(", and ")
+    }
+}
+
 /// Why a used column takes the Legacy route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Uncertified {

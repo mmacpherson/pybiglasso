@@ -203,6 +203,22 @@ def test_an_uncertified_anchor_warns_for_itself(family, routes):
     )
 
 
+def test_uncertified_anchor_warnings_print_stored_values():
+    # A bound just above the target and an interval narrower than six
+    # significant digits: the words must not round either inward.
+    from pybiglasso.fit import _inconclusive
+
+    assert _inconclusive(1.0004e-8, 1.0000001, 1.0000003, False, False) == (
+        "its standardized mean is bounded only by 1.0004e-08 (the stored bound), "
+        "and its scale isn't certified against its variance interval "
+        "[1.0000001, 1.0000003] (the stored endpoints)"
+    )
+    nan = math.nan
+    assert _inconclusive(nan, nan, nan, False, False) == (
+        "its standardized mean couldn't be bounded, and its variance couldn't be enclosed"
+    )
+
+
 def test_fixture_d_the_null_score_makes_the_automatic_grid_unrepresentable():
     X = np.asfortranarray(np.array([[2.0**53], [2.0**53], [2.0**53 + 2]]))
     y = np.array([1.0, 0.0, 0.0])
@@ -547,6 +563,7 @@ def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, monkeypatch):
 
 from support.certificates import (  # noqa: E402
     KKT_TOL,
+    assert_same_optimum,
     gaussian_subgradient_residual,
     subgradient_residual,
 )
@@ -608,9 +625,10 @@ def exact_standardized(path, X):
 # Fails on main, observed for the Gaussian family: main's one-float centers
 # of the anchored columns miss their means, so the intercept and the slopes
 # miss their stationarity conditions.
+@pytest.mark.parametrize("alpha", [1.0, 0.5])
 @pytest.mark.parametrize("family", ["gaussian", "binomial"])
 def test_anchored_fits_are_stationary_against_exact_mean_standardization(
-    family, routes
+    family, alpha, routes
 ):
     X, k, m, i = anchored_design()
     y = (
@@ -619,7 +637,9 @@ def test_anchored_fits_are_stationary_against_exact_mean_standardization(
         else ((k + (i % 3) >= 3) ^ (i % 7 == 0)).astype(float)
     )
     factors = [0.0, 1.0, 1.0, 2.0]
-    path, messages = fit(X, y, family, penalty_factor=factors, nlambda=6, eps=1e-14)
+    path, messages = fit(
+        X, y, family, alpha=alpha, penalty_factor=factors, nlambda=6, eps=1e-14
+    )
     route = routes[-1]
     assert list(route[:2]) == [ANCHORED, ANCHORED] and not messages, (route, messages)
     assert (path.center_offset[:2] != 0).all()
@@ -655,8 +675,8 @@ def test_integer_translation_leaves_the_standardized_problem_unchanged(family, r
         if family == "gaussian"
         else ((k >= 2) ^ (i % 7 == 0)).astype(float)
     )
-    far, _ = fit(X, y, family, nlambda=5, eps=1e-12)
-    near, _ = fit(shifted, y, family, nlambda=5, eps=1e-12)
+    far, _ = fit(X, y, family, nlambda=5, eps=1e-14)
+    near, _ = fit(shifted, y, family, nlambda=5, eps=1e-14)
     assert routes[0][0] == ANCHORED and routes[1][0] == ORDINARY
     assert far.scale[0] == near.scale[0] == math.sqrt(20)
     h_far = (X[:, 0] - far.center[0]) - far.center_offset[0]
@@ -671,6 +691,45 @@ def test_integer_translation_leaves_the_standardized_problem_unchanged(family, r
         np.testing.assert_array_equal(
             far.decision_function(X), near.decision_function(shifted)
         )
+    else:
+        # The binomial updates round differently on the two columns (shift
+        # times z on the anchored one, (shift / s) times x' - c' on the
+        # other), so the two fits are two approximate solutions of one
+        # problem. Both pass its KKT conditions within the cap their eps
+        # allows, which bounds their distance; each row's prediction then
+        # differs by at most its standardized norm times that distance,
+        # plus each fit's forward evaluation bound.
+        from test_centered_prediction import exact_centered, forward_bound
+
+        Z, theta_far = exact_standardized(far, X)
+        Z_near, theta_near = exact_standardized(near, shifted)
+        np.testing.assert_array_equal(Z, Z_near)
+        rows = np.linalg.norm(Z, axis=1)
+        for k in range(1, len(far)):
+            a, b = theta_far(k), theta_near(k)
+            _, bound = assert_same_optimum(Z, y, a, b, far.lambdas[k], far.alpha, 1.0)
+            # each theta is the exact one rounded once per component; 2u covers
+            # that rounding relative to either value
+            slack = Fraction(bound) + 2 * U * Fraction(
+                np.linalg.norm(a) + np.linalg.norm(b)
+            )
+            exact = zip(
+                exact_centered(far, X, k), exact_centered(near, shifted, k), strict=True
+            )
+            bounds = zip(
+                forward_bound(far, X, k), forward_bound(near, shifted, k), strict=True
+            )
+            scores = zip(
+                far.decision_function(X)[:, k],
+                near.decision_function(shifted)[:, k],
+                strict=True,
+            )
+            for row, (ef, en), (bf, bn), (pf, pn) in zip(
+                rows, exact, bounds, scores, strict=True
+            ):
+                gap = (1 + U) * Fraction(row) * slack
+                assert abs(ef - en) <= gap, (k, row)
+                assert abs(Fraction(pf) - Fraction(pn)) <= gap + bf + bn
 
 
 @pytest.mark.soak

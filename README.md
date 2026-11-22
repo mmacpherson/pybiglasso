@@ -620,8 +620,9 @@ with a comment beginning "Differs from R biglasso".
 **Logistic regression.**
 
 - **First lambda.** R sets the automatic grid's largest lambda from each
-  column's score against `y`: the largest absolute score of a penalized
-  column, divided by `alpha` and that column's penalty factor. Against `y`,
+  column's score against `y`: the maximum, over the used columns with a
+  positive penalty factor, of the absolute score divided by `alpha` times
+  that column's penalty factor. Against `y`,
   a standardized column's score picks up the mean response times its
   standardized mean, which rounding can leave nonzero. In default mode, with
   the default floating-point environment, pybiglasso scores against the

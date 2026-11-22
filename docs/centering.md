@@ -175,7 +175,9 @@ A column's standardization is chosen in this order:
    for every n ≥ 180,143,977, and the eight counts in between aren't
    classified.
 3. Otherwise, the column is **reread** about the same c, in the same row
-   order, for Sum2(e) and Sum2(f). If no correction was applied:
+   order, for Sum2(e) and Sum2(f). If P111 is false (a requested
+   correction that rounds back to c still counts as P111, and skips both
+   Ordinary tests and Rescaled):
    - **Ordinary** again, by Lemmas B and C at the same scale;
    - else **Rescaled**: today's center, scale s′ = fl(√fl(res₂ / n)),
      certified by Lemmas B and C at s′.

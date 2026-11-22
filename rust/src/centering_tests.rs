@@ -432,3 +432,26 @@ fn an_uncertified_anchor_reports_its_own_checks_not_an_imprecise_center() {
     assert!(w.mean_certified && w.mean_bound <= TAU && !w.forced);
     assert!(!w.variance_certified && w.variance.0.is_nan() && w.variance.1.is_nan());
 }
+
+#[test]
+fn uncertified_anchor_warnings_print_stored_values() {
+    // A bound just above the target and an interval narrower than six
+    // significant digits: the words must not round either inward.
+    let w = Inconclusive {
+        mean_bound: 1.0004e-8,
+        variance: (1.0000001, 1.0000003),
+        mean_certified: false,
+        variance_certified: false,
+        forced: false,
+    };
+    assert_eq!(
+        w.describe(),
+        "its standardized mean is bounded only by 1.0004e-8 (the stored bound), and its scale isn't \
+         certified against its variance interval [1.0000001e0, 1.0000003e0] (the stored endpoints)"
+    );
+    let unavailable = Inconclusive { mean_bound: f64::NAN, variance: (f64::NAN, f64::NAN), ..w };
+    assert_eq!(
+        unavailable.describe(),
+        "its standardized mean couldn't be bounded, and its variance couldn't be enclosed"
+    );
+}
