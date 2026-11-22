@@ -61,6 +61,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
         .iter()
         .flat_map(|e| match *e {
             Event::ImpreciseCenter(j) => [4, j as u64],
+            Event::Uncertified(j, why) => [5 + why as u64, j as u64],
             Event::PrefitSaturated => [0, 0],
             Event::Dfmax(i) => [1, i as u64],
             Event::Saturated(i) => [2, i as u64],
@@ -187,8 +188,7 @@ fn isolated_path_child() {
                 }
                 let design = ContigX::<_, true> { x: x.view() };
                 let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: 128 };
-                let Standardization { center, scale, .. } = fit.center_scale().unwrap();
-                fit.run(center, scale).unwrap()
+                fit.run(fit.center_scale().unwrap()).unwrap()
             };
             let path = if worker_bad.starts_with("worker-") {
                 // Execute the fit on worker 0; the last worker has FTZ/DAZ set.
@@ -380,10 +380,9 @@ fn all_widths_threads_shadow_and_enabled_match_exact() {
         compare_traces(&shadow, &enabled, true);
         let all = stats(&enabled);
         assert!(all.iter().any(|s| s[0] > s[1] && s[3] > 0 && s[4] > 0), "no positive-radius/next-threshold skips");
-        assert!(
-            recentered_column_positive_skips(&enabled) > 0,
-            "no positive-radius score-read skip on repaired column 0"
-        );
+        // Column 0, which main repairs under #111, is anchored in default
+        // mode: it takes no cross-epoch certificate.
+        assert_eq!(recentered_column_positive_skips(&enabled), 0, "positive-radius skip on anchored column 0");
         for s in all {
             assert!(s[0] >= s[1]);
         }
@@ -674,9 +673,9 @@ fn add_case<D: Design>(
     rows: Option<&[usize]>,
 ) {
     let fit = Fit { x, y, params, mask, rows, n_fit: rows.map_or(y.len(), |r| r.len()) };
-    let Standardization { center, scale, mask_safe: safe, .. } = fit.center_scale().unwrap();
-    assert!(safe);
-    let path = fit.run(center, scale).unwrap();
+    let standardization = fit.center_scale().unwrap();
+    assert!(standardization.mask_safe);
+    let path = fit.run(standardization).unwrap();
     out.extend(path_bytes(&path));
 }
 
@@ -717,12 +716,17 @@ fn recentered_cases(out: &mut Vec<u8>, alpha: f64) {
         });
         let design = ContigX::<_, true> { x: a.view() };
         let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: n };
-        let Standardization { center, scale, imprecise: warnings, .. } = fit.center_scale().unwrap();
-        assert_eq!(!warnings.is_empty(), unrepresentable);
+        let standardization = fit.center_scale().unwrap();
+        // Both far columns are anchored and certified, so neither warns;
+        // compatibility mode would warn about the unrepresentable one.
+        assert!(standardization.imprecise.is_empty());
+        assert_eq!(standardization.route[0], Route::Anchored);
         if !unrepresentable {
-            assert_eq!((center[0], scale[0]), (2f64.powi(50) + 1.0, 1.0));
+            // the compensated sum is exact: the anchor is the mean, offset 0
+            let s = &standardization;
+            assert_eq!((s.center[0], s.offset[0], s.scale[0]), (2f64.powi(50) + 1.0, 0.0, 1.0));
         }
-        out.extend(path_bytes(&fit.run(center, scale).unwrap()));
+        out.extend(path_bytes(&fit.run(standardization).unwrap()));
     }
 }
 

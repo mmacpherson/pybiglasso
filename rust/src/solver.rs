@@ -12,6 +12,8 @@ use rayon::prelude::*;
 
 #[path = "binomial.rs"]
 mod binomial;
+#[path = "centering.rs"]
+pub(crate) mod centering;
 #[path = "columns.rs"]
 mod columns;
 #[path = "gaussian.rs"]
@@ -22,6 +24,8 @@ mod gaussian_bound;
 mod kernels;
 
 use binomial::*;
+pub(crate) use centering::{Centering, Controls, Route, Uncertified};
+use centering::{FirstPass, NoTrace, Trace};
 pub(crate) use columns::*;
 use kernels::*;
 
@@ -81,13 +85,18 @@ const SCALE_MIN: f64 = 1e-6;
 /// for the default mode's one residual-mean correction.
 pub(crate) const CENTER_ERROR_MAX: f64 = 1e-6;
 
-fn corrected_center(mean: f64, scale: f64, residual_mean: f64, compatible: bool) -> Option<f64> {
-    if compatible
-        || !mean.is_finite()
+/// Whether a column's measured standardized mean is material: #111's
+/// predicate, exactly as main evaluates it on its first centered pass
+/// (written as main's negation, so a NaN residual mean decides alike).
+fn material_center_error(mean: f64, scale: f64, residual_mean: f64) -> bool {
+    !(!mean.is_finite()
         || !scale.is_finite()
         || scale <= SCALE_MIN
-        || (residual_mean / scale).abs() <= CENTER_ERROR_MAX
-    {
+        || (residual_mean / scale).abs() <= CENTER_ERROR_MAX)
+}
+
+fn corrected_center(mean: f64, scale: f64, residual_mean: f64, compatible: bool) -> Option<f64> {
+    if compatible || !material_center_error(mean, scale, residual_mean) {
         return None;
     }
     let corrected = mean + residual_mean;
@@ -138,6 +147,8 @@ pub(crate) type OnLambda<'a> = dyn Fn(&Path, usize) -> Result<bool, String> + Sy
 pub(crate) enum Event {
     /// A column of X (by its index) that couldn't be centered precisely
     ImpreciseCenter(usize),
+    /// A column standardized as main does, without certified centering
+    Uncertified(usize, Uncertified),
     PrefitSaturated,
     Dfmax(usize),
     Saturated(usize),
@@ -147,15 +158,14 @@ pub(crate) enum Event {
 pub(crate) struct Path {
     pub(crate) center: Vec<f64>,
     /// What each column's standardized values subtract after the center:
-    /// x is standardized as ((x - center) - offset) / scale where anchored.
-    /// Every column is unanchored (offset 0) until anchored centering is
-    /// selected; predictions already evaluate this centered form.
-    // Read by the bindings, which native tests don't build.
-    #[cfg_attr(test, allow(dead_code))]
+    /// x is standardized as ((x - center) - offset) / scale where anchored,
+    /// and as (x - center) / scale elsewhere (offset 0).
     pub(crate) offset: Vec<f64>,
-    #[cfg_attr(test, allow(dead_code))]
     pub(crate) anchored: Vec<bool>,
     pub(crate) scale: Vec<f64>,
+    /// Each column's route; the bindings report it for tests
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) route: Vec<Route>,
     pub(crate) col_map: Vec<usize>,
     pub(crate) lambda: Vec<f64>,
     pub(crate) intercept: Vec<f64>,
@@ -170,41 +180,79 @@ pub(crate) struct Path {
 /// What center_scale finds.
 pub(crate) struct Standardization {
     pub(crate) center: Vec<f64>,
+    pub(crate) offset: Vec<f64>,
+    pub(crate) anchored: Vec<bool>,
     pub(crate) scale: Vec<f64>,
+    pub(crate) route: Vec<Route>,
     /// With a mask, whether the rows it leaves out are safe to sweep (see
     /// LEFT_OUT_Z_MAX); always true otherwise
     pub(crate) mask_safe: bool,
+    /// The fit's floating-point decision: whether certified centering ran.
+    /// Compatibility mode and unsupported fits run main's arithmetic.
+    pub(crate) supported: bool,
     /// The columns that couldn't be centered precisely
     pub(crate) imprecise: Vec<usize>,
+    /// The used columns standardized without certified centering, and why
+    pub(crate) uncertified: Vec<(usize, Uncertified)>,
 }
 
 /// One column's part of a Standardization.
 struct ColumnStandardization {
-    center: f64,
-    scale: f64,
+    /// Main's own final center and scale, which decide eligibility and
+    /// rejection
+    main: Centering,
+    /// The standardization the kernels use, and its route
+    centering: Centering,
+    route: Route,
+    uncertified: Option<Uncertified>,
     /// The rows being fit hold NaN or infinity
     nonfinite: bool,
     /// The rows a mask leaves out are safe to sweep
     left_out_safe: bool,
-    /// The mean of the centered values, which should be exactly 0
+    /// Main's mean of its centered values, which should be exactly 0
     center_error: f64,
 }
 
 /// A column's sums about a center, over the rows being fit.
+#[derive(Clone, Copy)]
 struct CenteredSums {
     squares: f64,
     deviations: f64,
 }
 
 impl Path {
-    /// Every column unanchored: offsets 0, beside these centers.
-    pub(crate) fn unanchored(center: &[f64]) -> (Vec<f64>, Vec<bool>) {
-        (vec![0.0; center.len()], vec![false; center.len()])
+    /// Column jj's standardization.
+    #[inline(always)]
+    pub(crate) fn centering(&self, jj: usize) -> Centering {
+        Centering {
+            center: self.center[jj],
+            offset: self.offset[jj],
+            scale: self.scale[jj],
+            anchored: self.anchored[jj],
+        }
     }
 
-    /// Adds an event for each column center_scale couldn't center precisely.
-    pub(crate) fn note_imprecise(&mut self, columns: Vec<usize>) {
-        self.events.splice(0..0, columns.into_iter().map(Event::ImpreciseCenter));
+    /// A path for standardization `s`, with nl lambdas to fill and the
+    /// columns it warns about as its first events.
+    pub(crate) fn new(s: Standardization, col_map: Vec<usize>, nl: usize, intercept: f64) -> Self {
+        let mut events: Vec<Event> = s.imprecise.into_iter().map(Event::ImpreciseCenter).collect();
+        events.extend(s.uncertified.into_iter().map(|(j, why)| Event::Uncertified(j, why)));
+        Path {
+            center: s.center,
+            offset: s.offset,
+            anchored: s.anchored,
+            scale: s.scale,
+            route: s.route,
+            col_map,
+            lambda: vec![0.0; nl],
+            intercept: vec![intercept; nl],
+            coef_rows: vec![None; nl],
+            coef_vals: vec![None; nl],
+            iters: vec![0; nl],
+            deviance: vec![0.0; nl],
+            n_reject: vec![0; nl],
+            events,
+        }
     }
 }
 
@@ -224,7 +272,7 @@ pub(crate) struct Fit<'a, D> {
 }
 
 impl<D: Design> Fit<'_, D> {
-    /// Each column's center and scale, from the rows being fit; and, with a
+    /// Each column's standardization, from the rows being fit; and, with a
     /// mask, whether the rows it leaves out are safe to sweep (see
     /// LEFT_OUT_Z_MAX). X may hold anything in rows that aren't fit.
     /// Differs from R biglasso: R derives scales from raw sums, which can lose
@@ -233,38 +281,92 @@ impl<D: Design> Fit<'_, D> {
     /// Also returns the columns whose standardized mean, measured in the
     /// final moment pass, is off by more than CENTER_ERROR_MAX.
     pub(crate) fn center_scale(&self) -> Result<Standardization, String> {
-        let columns: Vec<ColumnStandardization> =
-            (0..self.x.ncol()).into_par_iter().map(|j| self.standardize_column(&self.x.col(j))).collect();
+        self.center_scale_with(&Controls::default())
+    }
+
+    /// center_scale, with the selection ladder's test controls.
+    pub(crate) fn center_scale_with(&self, controls: &Controls) -> Result<Standardization, String> {
+        // Differs from R biglasso, which centers about the raw-sum mean and
+        // scales by the RMS about it: in default mode, with supported
+        // arithmetic, each used column takes a certified route
+        // (docs/centering.md); its standardized mean is within TAU of 0 and
+        // its scale's square within 1 +- 2 TAU of the variance, or it warns.
+        // r_compatible keeps R's arithmetic. The floating-point decision is
+        // made once for the whole fit, on every worker.
+        let supported =
+            !self.params.r_compatible && self.n_fit <= centering::N_MAX && gaussian_bound::pool_arithmetic_ok();
+        let controls = supported.then_some(controls);
+        let columns: Vec<ColumnStandardization> = (0..self.x.ncol())
+            .into_par_iter()
+            .map(|j| self.standardize_column(&self.x.col(j), controls, &mut NoTrace))
+            .collect();
+        // Rejections see main's own values only, in main's order.
         if columns.iter().any(|c| c.nonfinite) {
             return Err("X must contain only finite values (no NaN or infinity) in the rows used for fitting.".into());
         }
-        if columns.iter().any(|c| !c.center.is_finite() || !c.scale.is_finite()) {
+        if columns.iter().any(|c| !c.main.center.is_finite() || !c.main.scale.is_finite()) {
             return Err("X has values too large to standardize safely.".into());
         }
         let imprecise = (columns.iter().enumerate())
-            .filter(|(_, c)| c.scale > SCALE_MIN && (c.center_error / c.scale).abs() > CENTER_ERROR_MAX)
+            .filter(|(_, c)| match c.route {
+                // main's warning, wherever main's arithmetic stands
+                Route::Unchecked | Route::Legacy => {
+                    c.main.scale > SCALE_MIN && (c.center_error / c.main.scale).abs() > CENTER_ERROR_MAX
+                }
+                Route::AnchoredWarned => true,
+                _ => false,
+            })
             .map(|(j, _)| j)
             .collect();
         Ok(Standardization {
-            center: columns.iter().map(|c| c.center).collect(),
-            scale: columns.iter().map(|c| c.scale).collect(),
+            center: columns.iter().map(|c| c.centering.center).collect(),
+            offset: columns.iter().map(|c| c.centering.offset).collect(),
+            anchored: columns.iter().map(|c| c.centering.anchored).collect(),
+            scale: columns.iter().map(|c| c.centering.scale).collect(),
+            route: columns.iter().map(|c| c.route).collect(),
             mask_safe: columns.iter().all(|c| c.left_out_safe),
+            supported,
             imprecise,
+            uncertified: (columns.iter().enumerate()).filter_map(|(j, c)| c.uncertified.map(|u| (j, u))).collect(),
         })
     }
 
-    fn standardize_column<C: Col>(&self, c: &C) -> ColumnStandardization {
+    /// One column's standardization. Main's sequence runs verbatim and
+    /// decides eligibility and rejection; a supported fit (`controls`) then
+    /// selects a route for a used column.
+    fn standardize_column<C: Col, T: Trace>(
+        &self,
+        c: &C,
+        controls: Option<&Controls>,
+        t: &mut T,
+    ) -> ColumnStandardization {
         let nf = self.n_fit as f64;
         let (mut total, mut nonfinite) = (0.0, false);
+        t.section("pass 1");
         self.for_each_fitted(c, |v| {
+            let before = total;
             nonfinite |= !v.is_finite();
             total += v;
+            if t.traced() {
+                t.op("today: total", "add", &[before, v], total, None, Some(total));
+            }
         });
-        let mut center = total / nf;
+        let first_center = total / nf;
+        t.note("total", total);
+        t.note("center", first_center);
+        // Pass 2: today's sums about the first center, and with a supported
+        // fit the added accumulators, from the same values in the same order
+        let controls = controls.filter(|_| !nonfinite);
+        t.section("pass 2");
+        let (first_sums, added) = match controls {
+            Some(_) => self.centered_sums::<_, _, true>(c, first_center, t),
+            None => self.centered_sums::<_, _, false>(c, first_center, t),
+        };
+        let first_scale = (first_sums.squares / nf).sqrt();
+        // Main's sequence, verbatim
+        let (mut center, mut sums, mut scale) = (first_center, first_sums, first_scale);
         // deviations: what the centered values leave over, which binary64
         // rounding of the center (or of its sum) leaves nonzero
-        let mut sums = self.centered_sums(c, center);
-        let mut scale = (sums.squares / nf).sqrt();
         if !nonfinite
             && let Some(corrected) = corrected_center(center, scale, sums.deviations / nf, self.params.r_compatible)
         {
@@ -275,9 +377,37 @@ impl<D: Design> Fit<'_, D> {
             // algebraically can cancel, and may not describe the actual
             // rounded differences about this new, one-float center.
             center = corrected;
-            sums = self.centered_sums(c, center);
+            sums = self.centered_sums::<_, _, false>(c, center, &mut NoTrace).0;
             scale = (sums.squares / nf).sqrt();
         }
+        let main = Centering::plain(center, scale);
+        t.section("main");
+        for (name, v) in [
+            ("first scale", first_scale),
+            ("first residual mean", first_sums.deviations / nf),
+            ("center", center),
+            ("scale", scale),
+            ("residual mean", sums.deviations / nf),
+        ] {
+            t.note(name, v);
+        }
+        let usable = center.is_finite() && scale.is_finite();
+        let selected = match controls {
+            _ if usable && scale <= SCALE_MIN => {
+                centering::Selected { route: Route::Dropped, centering: main, uncertified: None }
+            }
+            Some(controls) if usable => {
+                let first = FirstPass {
+                    center: first_center,
+                    scale: first_scale,
+                    residual_mean: first_sums.deviations / nf,
+                    moments: added.moments(self.n_fit, t),
+                };
+                self.select(c, &first, main, controls, t)
+            }
+            _ => centering::Selected { route: Route::Unchecked, centering: main, uncertified: None },
+        };
+        let k = selected.centering;
         let (mut out_lo, mut out_hi, mut out_finite) = (f64::INFINITY, f64::NEG_INFINITY, true);
         let mut hint = 0;
         for i in (0..c.n()).filter(|&i| !self.fits(i)) {
@@ -285,27 +415,56 @@ impl<D: Design> Fit<'_, D> {
             out_finite &= v.is_finite();
             (out_lo, out_hi) = (out_lo.min(v), out_hi.max(v));
         }
-        // columns too constant to use are never swept
-        let out_deviation = if out_lo > out_hi { 0.0 } else { (out_lo - center).abs().max((out_hi - center).abs()) };
+        // columns too constant to use are never swept; h is monotone in x,
+        // so the extremes bound every left-out row's difference
+        let out_deviation = if out_lo > out_hi { 0.0 } else { k.h(out_lo).abs().max(k.h(out_hi).abs()) };
         ColumnStandardization {
-            center,
-            scale,
+            main,
+            centering: k,
+            route: selected.route,
+            uncertified: selected.uncertified,
             nonfinite,
-            left_out_safe: scale <= SCALE_MIN || (out_finite && out_deviation <= LEFT_OUT_Z_MAX * scale),
+            left_out_safe: k.scale <= SCALE_MIN || (out_finite && out_deviation <= LEFT_OUT_Z_MAX * k.scale),
             center_error: sums.deviations / nf,
         }
     }
 
     /// The sums of squares and of deviations about `center`, in the order
-    /// for_each_fitted visits the rows.
-    fn centered_sums<C: Col>(&self, c: &C, center: f64) -> CenteredSums {
+    /// for_each_fitted visits the rows; with CERTIFY, the added accumulators
+    /// too, as separate variables from the same differences.
+    fn centered_sums<C: Col, T: Trace, const CERTIFY: bool>(
+        &self,
+        c: &C,
+        center: f64,
+        t: &mut T,
+    ) -> (CenteredSums, centering::Accumulators) {
         let mut sums = CenteredSums { squares: 0.0, deviations: 0.0 };
+        let mut added = centering::Accumulators::default();
         self.for_each_fitted(c, |v| {
+            let before = sums;
             let d = v - center;
             sums.squares += d.powi(2);
             sums.deviations += d;
+            if CERTIFY {
+                if t.traced() {
+                    t.op("e", "sub", &[v, center], d, None, Some(d));
+                    t.op("today: e^2", "mul", &[d, d], d.powi(2), None, Some(d.powi(2)));
+                    t.op("today: squares", "add", &[before.squares, d.powi(2)], sums.squares, None, Some(sums.squares));
+                    t.op(
+                        "today: deviations",
+                        "add",
+                        &[before.deviations, d],
+                        sums.deviations,
+                        None,
+                        Some(sums.deviations),
+                    );
+                }
+                added.add(d, t);
+            }
         });
-        sums
+        t.note("naive squares", sums.squares);
+        t.note("naive deviations", sums.deviations);
+        (sums, added)
     }
 
     /// Visits a column's values in the rows being fit: in row_indices' order
@@ -334,7 +493,7 @@ impl<D: Design> Fit<'_, D> {
         path.col_map
             .par_iter()
             .with_min_len(16)
-            .map(|&jj| standardized_score(&self.x.col(jj), s, s_sum, path.center[jj], path.scale[jj], nf))
+            .map(|&jj| standardized_score(&self.x.col(jj), s, s_sum, &path.centering(jj), nf))
             .collect()
     }
 
@@ -354,11 +513,11 @@ impl<D: Design> Fit<'_, D> {
         Ok(true)
     }
 
-    pub(crate) fn run(&self, center: Vec<f64>, scale: Vec<f64>) -> Result<Path, String> {
+    pub(crate) fn run(&self, standardization: Standardization) -> Result<Path, String> {
         if self.params.family == Family::Gaussian {
-            return self.run_gaussian(center, scale);
+            return self.run_gaussian(standardization);
         }
-        self.run_binomial(center, scale)
+        self.run_binomial(standardization)
     }
 }
 

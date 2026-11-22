@@ -62,13 +62,25 @@ pub(crate) fn null_model(y: &[f64], rows: Option<&[usize]>) -> Result<(f64, f64)
 }
 
 /// Stable score and curvature from centered values in left-to-right row order.
-fn centered_moments<C: Col>(c: &C, r: &[f64], w: &[f64], center: f64, scale: f64, n_fit: f64) -> (f64, f64) {
+fn centered_moments<C: Col>(c: &C, r: &[f64], w: &[f64], k: &Centering, n_fit: f64) -> (f64, f64) {
     let n = c.n();
+    let (center, scale) = (k.center, k.scale);
     let (mut xwr, mut wxx) = (0.0, 0.0);
-    for i in 0..n {
-        let z = (c.at(i) - center) / scale;
-        xwr += z * w[i] * r[i];
-        wxx += w[i] * z * z;
+    if k.anchored {
+        // Differs from R biglasso, which never anchors: the certified
+        // standardized values ((x - a) - d) / s
+        let offset = k.offset;
+        for i in 0..n {
+            let z = ((c.at(i) - center) - offset) / scale;
+            xwr += z * w[i] * r[i];
+            wxx += w[i] * z * z;
+        }
+    } else {
+        for i in 0..n {
+            let z = (c.at(i) - center) / scale;
+            xwr += z * w[i] * r[i];
+            wxx += w[i] * z * z;
+        }
     }
     (xwr, wxx / n_fit)
 }
@@ -110,38 +122,45 @@ impl Sums<f64> {
 }
 
 /// One pass of the coordinate sweep over the rows: with SHIFT, move r and eta
-/// by the last coordinate's change, delta * (x - c) on column `prev`, and sum
-/// w r; then with MOMENTS, the next column's moments on the shifted r. Fused,
-/// each row sees the same arithmetic, in the same order, as the two passes.
-struct Pass<'a, C, const SHIFT: bool, const MOMENTS: bool> {
+/// by the last coordinate's change, delta * (x - c) on column `prev`, or
+/// delta * ((x - c) - offset) where ANCHORED, and sum w r; then with MOMENTS,
+/// the next column's moments on the shifted r. Fused, each row sees the same
+/// arithmetic, in the same order, as the two passes.
+struct Pass<'a, C, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool = false> {
     prev: &'a C,
     delta: f64,
     c: f64,
+    offset: f64,
     next: &'a C,
 }
 
 impl<'a, C> Pass<'a, C, true, false> {
     fn shift(prev: &'a C, delta: f64, c: f64) -> Self {
-        Pass { prev, delta, c, next: prev }
+        Pass { prev, delta, c, offset: 0.0, next: prev }
+    }
+}
+impl<'a, C> Pass<'a, C, true, false, true> {
+    fn shift_anchored(prev: &'a C, delta: f64, c: f64, offset: f64) -> Self {
+        Pass { prev, delta, c, offset, next: prev }
     }
 }
 impl<'a, C> Pass<'a, C, false, true> {
     fn moments(next: &'a C) -> Self {
-        Pass { prev: next, delta: 0.0, c: 0.0, next }
+        Pass { prev: next, delta: 0.0, c: 0.0, offset: 0.0, next }
     }
 }
 impl<'a, C> Pass<'a, C, true, true> {
     fn shift_then_moments(prev: &'a C, delta: f64, c: f64, next: &'a C) -> Self {
-        Pass { prev, delta, c, next }
+        Pass { prev, delta, c, offset: 0.0, next }
     }
 }
 
-impl<C: Col, const SHIFT: bool, const MOMENTS: bool> Pass<'_, C, SHIFT, MOMENTS> {
+impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> Pass<'_, C, SHIFT, MOMENTS, ANCHORED> {
     /// One row, or one register of rows.
     #[inline(always)]
-    fn row<T: Num>((delta, c): (T, T), (xp, xn): (T, T), r: &mut T, eta: &mut T, w: T, acc: &mut Sums<T>) {
+    fn row<T: Num>((delta, c, o): (T, T, T), (xp, xn): (T, T), r: &mut T, eta: &mut T, w: T, acc: &mut Sums<T>) {
         if SHIFT {
-            let d = delta * (xp - c);
+            let d = if ANCHORED { delta * ((xp - c) - o) } else { delta * (xp - c) };
             *r -= d;
             *eta += d;
             acc.wr += w * *r;
@@ -170,7 +189,7 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool> Pass<'_, C, SHIFT, MOMENTS>
         let (ev, _) = S::as_mut_simd_f64s(eb);
         let (wv, _) = S::as_simd_f64s(&w[..body]);
         let v = |x| V(simd, x);
-        let k = (v(simd.splat_f64s(self.delta)), v(simd.splat_f64s(self.c)));
+        let k = (v(simd.splat_f64s(self.delta)), v(simd.splat_f64s(self.c)), v(simd.splat_f64s(self.offset)));
         let zero = Block([0.0; LANES]);
         let mut acc = [Sums::zero(v(simd.splat_f64s(0.0))); LANES];
         let mut start = 0;
@@ -203,7 +222,7 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool> Pass<'_, C, SHIFT, MOMENTS>
             let i = body + i;
             let xp = if SHIFT { prev.at(i) } else { 0.0 };
             let xn = if MOMENTS { next.at(i) } else { 0.0 };
-            Self::row((self.delta, self.c), (xp, xn), r, eta, w[i], &mut tail);
+            Self::row((self.delta, self.c, self.offset), (xp, xn), r, eta, w[i], &mut tail);
         }
         Sums {
             wr: fold(acc.map(|a| a.wr)) + tail.wr,
@@ -244,7 +263,9 @@ struct Chunks<'a, P> {
     eta: &'a mut [f64],
     w: &'a [f64],
 }
-impl<C: Col, const SHIFT: bool, const MOMENTS: bool> WithSimd for Chunks<'_, Pass<'_, C, SHIFT, MOMENTS>> {
+impl<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool> WithSimd
+    for Chunks<'_, Pass<'_, C, SHIFT, MOMENTS, ANCHORED>>
+{
     type Output = Sums<f64>;
     #[inline(always)]
     fn with_simd<S: Simd>(self, simd: S) -> Sums<f64> {
@@ -260,6 +281,15 @@ impl<C: Col, const SHIFT: bool, const MOMENTS: bool> WithSimd for Chunks<'_, Pas
         }
         sums
     }
+}
+
+/// A coordinate's change, waiting to be applied to r and eta: delta is the
+/// change in beta divided by the column's scale.
+#[derive(Clone, Copy)]
+struct Pending {
+    jj: usize,
+    delta: f64,
+    k: Centering,
 }
 
 #[derive(PartialEq)]
@@ -368,27 +398,33 @@ impl<D: Design> Fit<'_, D> {
         let mut max_update: f64 = 0.0;
         let mut swr = st.sum_w_residuals;
         // A coordinate's shift waits for the next active column, so the two
-        // share a pass over the rows.
-        let mut pending: Option<(usize, f64, f64)> = None;
+        // share a pass over the rows (an anchored column's shift runs alone).
+        let mut pending: Option<Pending> = None;
         for j in 0..path.col_map.len() {
             if st.active[j] == 0 {
                 continue;
             }
             let jj = path.col_map[j];
             let col = self.x.col(jj);
-            let (c, sc) = (path.center[jj], path.scale[jj]);
+            let k = path.centering(jj);
+            let (c, sc) = (k.center, k.scale);
             let (xwr, v);
+            if let Some(shifted) = pending.filter(|pending| pending.k.anchored) {
+                swr = self.shift(shifted, st);
+                pending = None;
+            }
             // Differs from R biglasso, which always uses raw moments: use
-            // centered values when cancellation would make them unreliable.
-            if c.abs() > 100.0 * sc {
-                if let Some((pj, delta, pc)) = pending.take() {
-                    swr = Pass::shift(&self.x.col(pj), delta, pc).sweep(n, &mut st.r, &mut st.eta, &st.w).wr;
+            // centered values when cancellation would make them unreliable,
+            // and always for an anchored column.
+            if k.anchored || c.abs() > 100.0 * sc {
+                if let Some(shifted) = pending.take() {
+                    swr = self.shift(shifted, st);
                 }
-                (xwr, v) = centered_moments(&col, &st.r, &st.w, c, sc, nrow);
+                (xwr, v) = centered_moments(&col, &st.r, &st.w, &k, nrow);
             } else {
                 let sums = match pending.take() {
-                    Some((pj, delta, pc)) => {
-                        let sums = Pass::shift_then_moments(&self.x.col(pj), delta, pc, &col).sweep(
+                    Some(Pending { jj: pj, delta, k: pk }) => {
+                        let sums = Pass::shift_then_moments(&self.x.col(pj), delta, pk.center, &col).sweep(
                             n,
                             &mut st.r,
                             &mut st.eta,
@@ -406,7 +442,7 @@ impl<D: Design> Fit<'_, D> {
                 // recompute if subtraction has lost more than about eight
                 // digits, including a positive but unreliable curvature
                 if !v0.is_finite() || numerator <= 1e-8 * magnitude {
-                    (xwr, v) = centered_moments(&col, &st.r, &st.w, c, sc, nrow);
+                    (xwr, v) = centered_moments(&col, &st.r, &st.w, &k, nrow);
                 } else {
                     (xwr, v) = ((sum_xwr - c * swr) / sc, v0);
                 }
@@ -433,15 +469,26 @@ impl<D: Design> Fit<'_, D> {
                 max_update = max_update.max(v * (shift * shift));
                 // Differs from R biglasso, which updates by (shift * (x - c)) / scale:
                 // one division per coordinate, not per row, so the row pass vectorizes.
-                pending = Some((jj, shift / sc, c));
+                pending = Some(Pending { jj, delta: shift / sc, k });
             }
             st.beta[j] = new_beta;
         }
-        if let Some((pj, delta, pc)) = pending {
-            swr = Pass::shift(&self.x.col(pj), delta, pc).sweep(n, &mut st.r, &mut st.eta, &st.w).wr;
+        if let Some(shifted) = pending {
+            swr = self.shift(shifted, st);
         }
         st.sum_w_residuals = swr;
         Ok(max_update)
+    }
+
+    /// Applies a pending coordinate's shift to r and eta alone; returns sum(w r).
+    fn shift(&self, Pending { jj, delta, k }: Pending, st: &mut State) -> f64 {
+        let n = self.x.nrow();
+        let col = self.x.col(jj);
+        if k.anchored {
+            Pass::shift_anchored(&col, delta, k.center, k.offset).sweep(n, &mut st.r, &mut st.eta, &st.w).wr
+        } else {
+            Pass::shift(&col, delta, k.center).sweep(n, &mut st.r, &mut st.eta, &st.w).wr
+        }
     }
 
     /// Score the columns that `eligible` picks; flag violators active (and strong,
@@ -462,7 +509,7 @@ impl<D: Design> Fit<'_, D> {
                     return 0;
                 }
                 let jj = path.col_map[j];
-                *z = standardized_score(&self.x.col(jj), s, s_sum, path.center[jj], path.scale[jj], nf);
+                *z = standardized_score(&self.x.col(jj), s, s_sum, &path.centering(jj), nf);
                 let l1 = lam * p.penalty_factor[jj] * p.alpha;
                 let l2 = lam * p.penalty_factor[jj] * (1.0 - p.alpha);
                 if (*z - beta[j] * l2).abs() > l1 {
@@ -545,9 +592,10 @@ impl<D: Design> Fit<'_, D> {
         path.coef_rows[il] = Some(rows);
     }
 
-    pub(super) fn run_binomial(&self, center: Vec<f64>, scale: Vec<f64>) -> Result<Path, String> {
+    pub(super) fn run_binomial(&self, standardization: Standardization) -> Result<Path, String> {
         let p = self.params;
         let nrow = self.x.nrow();
+        let scale = &standardization.scale;
         let col_map: Vec<usize> = (0..scale.len()).filter(|&j| scale[j] > SCALE_MIN).collect();
         let ncol_used = col_map.len();
         if ncol_used == 0 {
@@ -562,23 +610,26 @@ impl<D: Design> Fit<'_, D> {
         }
 
         let nl = p.nlambda;
-        let (offset, anchored) = Path::unanchored(&center);
-        let mut path = Path {
-            center,
-            offset,
-            anchored,
-            scale,
-            col_map,
-            lambda: vec![0.0; nl],
-            intercept: vec![0.0; nl],
-            coef_rows: vec![None; nl],
-            coef_vals: vec![None; nl],
-            iters: vec![0; nl],
-            deviance: vec![0.0; nl],
-            n_reject: vec![0; nl],
-            events: vec![],
+        // Differs from R biglasso, which scores the first lambda against y:
+        // a supported default fit with an automatic grid and no unpenalized
+        // columns scores against the null model's residual y - ybar (0 in
+        // rows not fit), so lambda_max is the null model's gradient. Against
+        // y the score adds ybar * sum(z), which a standardized column's
+        // rounding leaves nonzero. Compatibility mode, unsupported fits and
+        // supplied lambdas keep the score against y.
+        let null_score = standardization.supported && p.lambdas.is_none() && !mult.contains(&0.0);
+        let mut path = Path::new(standardization, col_map, nl, 0.0);
+        let z = if null_score {
+            let mut residual = Rows::new(nrow, 0.0);
+            for i in 0..nrow {
+                if self.fits(i) {
+                    residual[i] = self.y[i] - p.ybar;
+                }
+            }
+            self.compute_z(&path, &residual)
+        } else {
+            self.compute_z(&path, self.y)
         };
-        let z = self.compute_z(&path, self.y);
         let null_intercept = log(p.ybar / (1.0 - p.ybar));
         let thresh = p.eps * p.null_deviance / self.n_fit as f64;
         let lambda_max_of = |z: &[f64]| {

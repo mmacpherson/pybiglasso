@@ -409,6 +409,21 @@ def _assemble_path(results, data, alpha, family, r_compatible):
             stacklevel=3,
         )
 
+    reasons = {
+        "sums": "their sums are too large for it to be checked",
+        "spread": "their spread is too close to the minimum usable scale to "
+        "standardize with certified centering",
+    }
+    for reason, columns in results.pop("uncertified", {}).items():
+        if columns:
+            names = ", ".join(data.feature_names[index] for index in columns[:5])
+            more = f" and {len(columns) - 5} more" if len(columns) > 5 else ""
+            warnings.warn(
+                f"Column(s) {names}{more} of X are standardized without the "
+                f"certified centering, because {reasons[reason]}.",
+                stacklevel=3,
+            )
+
     # Keep the fitted prefix (saturation and dfmax can stop it early), then
     # return coefficients to X's original scale.
     fitted = np.flatnonzero(results["iters"] >= 0)
@@ -528,10 +543,15 @@ def _fit_path(X, y, row_indices, params, n_threads, on_lambda, family):
         family=family,
     )
     path.pop("row_path")  # gathered or masked rows; reported for tests
+    path.pop("route")  # each column's standardization route; reported for tests
     events = path.pop("events")
     path["imprecise_center"] = [j for kind, j in events if kind == "imprecise_center"]
+    path["uncertified"] = {
+        reason: [j for kind, j in events if kind == f"uncertified_{reason}"]
+        for reason in ("sums", "spread")
+    }
     for kind, il in events:
-        if kind == "imprecise_center":
+        if kind == "imprecise_center" or kind.startswith("uncertified_"):
             continue
         where = f"λ[{il + 1}/{params.nlambda}]"
         message = {

@@ -24,23 +24,21 @@ fn params(penalty_factor: &[f64]) -> Params<'_> {
     }
 }
 
+/// A path over unanchored columns with these centers and scales.
 fn path(center: Vec<f64>, scale: Vec<f64>, col_map: Vec<usize>) -> Path {
-    let (offset, anchored) = Path::unanchored(&center);
-    Path {
+    let p = center.len();
+    let standardization = Standardization {
         center,
-        offset,
-        anchored,
+        offset: vec![0.0; p],
+        anchored: vec![false; p],
         scale,
-        col_map,
-        lambda: vec![0.0],
-        intercept: vec![0.0],
-        coef_rows: vec![None],
-        coef_vals: vec![None],
-        iters: vec![0],
-        deviance: vec![0.0],
-        n_reject: vec![0],
-        events: vec![],
-    }
+        route: vec![Route::Unchecked; p],
+        mask_safe: true,
+        supported: false,
+        imprecise: vec![],
+        uncertified: vec![],
+    };
+    Path::new(standardization, col_map, 1, 0.0)
 }
 
 fn state(n: usize, p: usize) -> State {
@@ -178,7 +176,11 @@ fn centering_adds_only_one_streaming_read_to_eligible_columns() {
             p.r_compatible = compatible;
             let fit = Fit { x: &x, y: &y, params: &p, mask: None, rows: None, n_fit: 4096 };
             fit.center_scale().unwrap();
-            let passes = if !compatible && base != 0.0 { 3 } else { 2 };
+            // Default mode at 2^50: the prefix sums drop each +2, so the
+            // first center is 2^50 and #111 corrects it to 2^50 + 1 (main's
+            // third pass). The compensated sum is exact, so the anchor is
+            // 2^50 + 1 too, and its pass certifies: four passes.
+            let passes = if !compatible && base != 0.0 { 4 } else { 2 };
             assert_eq!(x.reads.load(Ordering::Relaxed), passes * 4096);
         }
     }
@@ -236,13 +238,26 @@ fn center_scale_flags_columns_binary64_cannot_center() {
     let p = params(&pf);
     let x = ContigX::<f64, true> { x: a.view() };
     let y: Vec<f64> = (0..16).map(|i| (i % 2) as f64).collect();
-    let fit = Fit { x: &x, y: &y, params: &p, mask: None, rows: None, n_fit: 16 };
-    let Standardization { center, scale, imprecise, .. } = fit.center_scale().unwrap();
-    assert_eq!(imprecise, [0]);
-    assert_eq!(center[1], 2f64.powi(30) + 6.0);
-    let mut path = path(center, scale, vec![0, 1]);
-    path.note_imprecise(imprecise);
+    // Compatibility mode keeps main's arithmetic and its warning.
+    let mut compatible = params(&pf);
+    compatible.r_compatible = true;
+    let fit = Fit { x: &x, y: &y, params: &compatible, mask: None, rows: None, n_fit: 16 };
+    let standardization = fit.center_scale().unwrap();
+    assert_eq!(standardization.imprecise, [0]);
+    assert_eq!(standardization.center[1], 2f64.powi(30) + 6.0);
+    let path = Path::new(standardization, vec![0, 1], 1, 0.0);
     assert!(matches!(path.events[..], [Event::ImpreciseCenter(0)]));
+    // Default mode anchors column 0 at fl(2^54 + 6) = 2^54 + 8 (the tie
+    // rounds to even): the first center is a multiple of 4, so every
+    // difference and the compensated sum are exact. The offset is the mean
+    // difference -2, and ((x - a) - d) = x - mean exactly, with variance 20:
+    // certified, unwarned. Column 1 centers exactly, as before.
+    let fit = Fit { x: &x, y: &y, params: &p, mask: None, rows: None, n_fit: 16 };
+    let s = fit.center_scale().unwrap();
+    assert_eq!(s.route, [Route::Anchored, Route::Ordinary]);
+    assert!(s.imprecise.is_empty() && s.uncertified.is_empty());
+    assert_eq!((s.center[0], s.offset[0], s.scale[0]), (2f64.powi(54) + 8.0, -2.0, 20f64.sqrt()));
+    assert_eq!((s.center[1], s.offset[1], s.scale[1]), (2f64.powi(30) + 6.0, 0.0, 20f64.sqrt()));
 }
 
 #[test]
@@ -253,13 +268,14 @@ fn centered_moments_and_score_avoid_large_offset_cancellation() {
     let w = [0.125; 16];
     let col = Contig::<_, true>(&x);
     // z=+/-1, r=z/4: sum(z*w*r)=1/2, mean(w*z^2)=1/8.
-    assert_eq!(centered_moments(&col, &r, &w, center, 2.0, 16.0), (0.5, 0.125));
-    assert_eq!(standardized_score(&col, &r, 0.0, center, 2.0, 16.0), 0.25);
+    let k = Centering::plain(center, 2.0);
+    assert_eq!(centered_moments(&col, &r, &w, &k, 16.0), (0.5, 0.125));
+    assert_eq!(standardized_score(&col, &r, 0.0, &k, 16.0), 0.25);
     // With a nonzero residual mean, the raw dot and center*sum(r) are both
     // about 2^34. Their difference loses this exact small correlation.
     let small = 2f64.powi(-25);
     let r: Vec<f64> = (0..16).map(|i| 1.0 + if i % 2 == 0 { -small } else { small }).collect();
-    assert_eq!(standardized_score(&col, &r, 16.0, center, 2.0, 16.0), small);
+    assert_eq!(standardized_score(&col, &r, 16.0, &k, 16.0), small);
 }
 
 fn close(actual: f64, expected: f64, operations: usize) {
