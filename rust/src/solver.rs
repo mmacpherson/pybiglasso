@@ -307,6 +307,9 @@ impl<D: Design> Fit<'_, D> {
         // made once for the whole fit, on every worker.
         let supported =
             !self.params.r_compatible && self.n_fit <= centering::N_MAX && gaussian_bound::pool_arithmetic_ok();
+        // native tests can force main's path in a supported environment
+        #[cfg(test)]
+        let supported = supported && std::env::var_os("PYBIGLASSO_TEST_UNSUPPORTED").is_none();
         let controls = supported.then_some(controls);
         let columns: Vec<ColumnStandardization> = (0..self.x.ncol())
             .into_par_iter()

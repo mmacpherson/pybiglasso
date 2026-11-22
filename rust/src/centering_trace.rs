@@ -285,6 +285,7 @@ fn trace_fit<D: Design>(fit: &Fit<'_, D>, controls: Option<&Controls>, rec: &mut
         ("offset", s.centering.offset),
         ("scale", s.centering.scale),
         ("anchored", f64::from(u8::from(s.centering.anchored))),
+        ("cheap_ordinary", f64::from(u8::from(s.cheap))),
         ("nonfinite", f64::from(u8::from(s.nonfinite))),
         ("left-out safe", f64::from(u8::from(s.left_out_safe))),
     ] {

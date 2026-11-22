@@ -112,6 +112,7 @@ fn isolated_path_child() {
         return;
     };
     let mut bytes = vec![];
+    let mut gates = vec![];
     let mut worker_support = vec![];
     for alpha in [1., 0.5] {
         let mut first_thread = None;
@@ -190,6 +191,24 @@ fn isolated_path_child() {
                 let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: 128 };
                 fit.run(fit.center_scale().unwrap()).unwrap()
             };
+            let gate = || {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                let _guard = if worker_bad.starts_with("main-") {
+                    Some(fp::Guard::new(worker_bad.trim_start_matches("main-")))
+                } else {
+                    None
+                };
+                binomial_gate(alpha)
+            };
+            gates.extend(if worker_bad.starts_with("worker-") {
+                pool.broadcast(|context| if context.index() == 0 { Some(gate()) } else { None })
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap()
+            } else {
+                pool.install(gate)
+            });
             let path = if worker_bad.starts_with("worker-") {
                 // Execute the fit on worker 0; the last worker has FTZ/DAZ set.
                 // This proves that checking only the fit thread is insufficient.
@@ -231,6 +250,7 @@ fn isolated_path_child() {
         }
     }
     fs::write(std::path::Path::new(&output).with_extension("fp"), worker_support).unwrap();
+    fs::write(std::path::Path::new(&output).with_extension("gate"), gates).unwrap();
     fs::write(output, bytes).unwrap();
 }
 
@@ -244,6 +264,9 @@ impl Drop for Cell {
     }
 }
 fn run(mode: &str, width: &str, fp: &str, fault: &str) -> Cell {
+    run_with(mode, width, fp, fault, &[])
+}
+fn run_with(mode: &str, width: &str, fp: &str, fault: &str, env: &[(&str, &str)]) -> Cell {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "gaussian-skip-{}-{}",
@@ -262,6 +285,7 @@ fn run(mode: &str, width: &str, fp: &str, fault: &str) -> Cell {
         .env("PYBIGLASSO_TEST_STATS", dir.join("stats"))
         .env("PYBIGLASSO_TEST_FP", fp)
         .env("PYBIGLASSO_TEST_FAULT", fault)
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     Cell { dir, result }
@@ -328,7 +352,7 @@ fn compare_traces(a: &Cell, b: &Cell, metadata: bool) {
     }
 }
 
-fn recentered_column_positive_skips(c: &Cell) -> usize {
+fn recentered_column_skips(c: &Cell, same_epoch: bool) -> usize {
     let word = |a: &[u8], i: usize| u64::from_ne_bytes(a[8 * i..8 * (i + 1)].try_into().unwrap());
     frames(&fs::read(c.dir.join("trace")).unwrap())
         .iter()
@@ -344,10 +368,11 @@ fn recentered_column_positive_skips(c: &Cell) -> usize {
             {
                 return false;
             }
-            // In enabled mode this plan skips the actual score read. A
-            // positive radius excludes unchanged-residual/epoch shortcuts.
+            // In enabled mode this plan skips the actual score read. A zero
+            // radius is the exact same-epoch reuse; a positive one, a
+            // cross-epoch certificate.
             let radius = f64::from_bits(word(&f[12], 0));
-            f[11][0] == 1 && radius.is_finite() && radius > 0.
+            f[11][0] == 1 && radius.is_finite() && if same_epoch { radius == 0. } else { radius > 0. }
         })
         .count()
 }
@@ -382,7 +407,11 @@ fn all_widths_threads_shadow_and_enabled_match_exact() {
         assert!(all.iter().any(|s| s[0] > s[1] && s[3] > 0 && s[4] > 0), "no positive-radius/next-threshold skips");
         // Column 0, which main repairs under #111, is anchored in default
         // mode: it takes no cross-epoch certificate.
-        assert_eq!(recentered_column_positive_skips(&enabled), 0, "positive-radius skip on anchored column 0");
+        assert_eq!(recentered_column_skips(&enabled, false), 0, "positive-radius skip on anchored column 0");
+        // exact same-epoch reuse stays on, and shadow mode checked each
+        // reuse against a fresh exact read
+        assert!(recentered_column_skips(&enabled, true) > 0, "no same-epoch reuse on anchored column 0");
+        assert!(recentered_column_skips(&shadow, true) > 0);
         for s in all {
             assert!(s[0] >= s[1]);
         }
@@ -718,12 +747,18 @@ fn recentered_cases(out: &mut Vec<u8>, alpha: f64) {
         let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: n };
         let standardization = fit.center_scale().unwrap();
         // Both far columns are anchored and certified, so neither warns;
-        // compatibility mode would warn about the unrepresentable one.
-        assert!(standardization.imprecise.is_empty());
-        assert_eq!(standardization.route[0], Route::Anchored);
+        // compatibility mode, or main's path, would warn about the
+        // unrepresentable one.
+        let s = &standardization;
+        if s.supported {
+            assert!(s.imprecise.is_empty());
+            assert_eq!(s.route[0], Route::Anchored);
+        } else {
+            assert_eq!(!s.imprecise.is_empty(), unrepresentable);
+        }
         if !unrepresentable {
-            // the compensated sum is exact: the anchor is the mean, offset 0
-            let s = &standardization;
+            // the compensated sum is exact: the anchor is the mean, offset 0;
+            // main's #111 correction reaches the same center
             assert_eq!((s.center[0], s.offset[0], s.scale[0]), (2f64.powi(50) + 1.0, 0.0, 1.0));
         }
         out.extend(path_bytes(&fit.run(standardization).unwrap()));
@@ -864,5 +899,123 @@ fn storage_cases(out: &mut Vec<u8>, alpha: f64) {
                 add_case(out, &ContigX::<_, true> { x: x.view() }, &y, &params, None, None);
             }
         }
+    }
+}
+
+/// A binomial automatic-grid fit whose first-lambda score depends on what
+/// it scores against: x cycles 1000, 1001, 1003, whose mean no binary64
+/// value holds, so its standardized values leave a nonzero mean. Its bytes:
+/// whether the fit was supported, each column's route, then the path.
+fn binomial_gate(alpha: f64) -> Vec<u8> {
+    let n = 129;
+    let x = Array2::from_shape_fn((n, 2).f(), |(i, j)| {
+        if j == 0 {
+            [1000., 1001., 1003.][i % 3]
+        } else if (i >> 1) & 1 == 0 {
+            -1.
+        } else {
+            1.
+        }
+    });
+    let y: Vec<f64> = (0..n).map(|i| f64::from(u8::from((i % 3 == 0) ^ (i % 5 == 0)))).collect();
+    let (ybar, null_deviance) = Family::Binomial.null_model(&y, None).unwrap();
+    let penalties = [1.; 2];
+    let params = Params {
+        family: Family::Binomial,
+        alpha,
+        lambdas: None,
+        nlambda: 4,
+        eps: 1e-10,
+        lambda_min: 0.5,
+        lambda_log_scale: false,
+        penalty_factor: &penalties,
+        dfmax: 2,
+        max_iter: 1000,
+        stop_on_saturation: false,
+        r_compatible: false,
+        ybar,
+        null_deviance,
+        on_lambda: None,
+    };
+    let design = ContigX::<_, true> { x: x.view() };
+    let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: n };
+    let standardization = fit.center_scale().unwrap();
+    let mut out = vec![u8::from(standardization.supported)];
+    out.extend(standardization.route.iter().map(|&r| r as u8));
+    out.extend(path_bytes(&fit.run(standardization).unwrap()));
+    out
+}
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn unsupported_pools_fit_mains_path_and_score_against_y() {
+    // Main's path, forced in this supported environment
+    let main = run_with("enabled", "auto", "", "", &[("PYBIGLASSO_TEST_UNSUPPORTED", "1")]);
+    succeeded(&main);
+    let expected = fs::read(main.dir.join("path.gate")).unwrap();
+    let supported = run("enabled", "auto", "", "");
+    succeeded(&supported);
+    let certified = fs::read(supported.dir.join("path.gate")).unwrap();
+    // the supported fit is certified, Ordinary, and its null-residual first
+    // lambda moves the grid's bits; main's scores against y
+    assert_eq!((certified[0], certified[1]), (1, Route::Ordinary as u8));
+    assert_eq!((expected[0], expected[1], expected[2]), (0, Route::Unchecked as u8, Route::Unchecked as u8));
+    assert_ne!(certified[3..], expected[3..]);
+    for mode in fp::flush_modes() {
+        for scope in ["main", "worker", "all"] {
+            let pool = run("enabled", "auto", &format!("{scope}-{mode}"), "");
+            succeeded(&pool);
+            // normal-valued inputs: the flush modes change no operation here
+            assert_eq!(fs::read(pool.dir.join("path.gate")).unwrap(), expected, "{scope}-{mode}");
+        }
+    }
+}
+
+#[test]
+fn unpenalized_columns_keep_mains_first_lambda() {
+    // With an unpenalized column the automatic grid is set from the
+    // residual its prefit leaves, never from the first-lambda score, so the
+    // null-residual change doesn't reach it: on Ordinary columns (main's
+    // center and scale) the fit is main's, bit for bit. Main's path is the
+    // same standardization marked unsupported.
+    let n = 129;
+    let x = Array2::from_shape_fn((n, 3).f(), |(i, j)| match j {
+        0 => [1000., 1001., 1003.][i % 3],
+        1 => [0., 1., 3., 4.][i % 4],
+        _ => {
+            if (i >> 1) & 1 == 0 {
+                -1.
+            } else {
+                1.
+            }
+        }
+    });
+    let y: Vec<f64> = (0..n).map(|i| f64::from(u8::from((i % 3 == 0) ^ (i % 5 == 0)))).collect();
+    let (ybar, null_deviance) = Family::Binomial.null_model(&y, None).unwrap();
+    for penalties in [[0., 1., 1.], [1., 0., 2.]] {
+        let params = Params {
+            family: Family::Binomial,
+            alpha: 1.,
+            lambdas: None,
+            nlambda: 4,
+            eps: 1e-10,
+            lambda_min: 0.5,
+            lambda_log_scale: false,
+            penalty_factor: &penalties,
+            dfmax: 3,
+            max_iter: 1000,
+            stop_on_saturation: false,
+            r_compatible: false,
+            ybar,
+            null_deviance,
+            on_lambda: None,
+        };
+        let design = ContigX::<_, true> { x: x.view() };
+        let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: n };
+        let supported = fit.center_scale().unwrap();
+        assert!(supported.supported && supported.route.iter().all(|&r| r == Route::Ordinary));
+        let mut main = fit.center_scale().unwrap();
+        main.supported = false;
+        assert_eq!(path_bytes(&fit.run(supported).unwrap()), path_bytes(&fit.run(main).unwrap()));
     }
 }

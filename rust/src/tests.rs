@@ -249,8 +249,8 @@ type Run = (String, Sums<f64>, Vec<f64>, Vec<f64>);
 
 /// A pass at every width this CPU runs, then as the solver runs it (the
 /// widest width) on one thread and on four.
-fn every_way<C: Col, const SHIFT: bool, const MOMENTS: bool>(
-    pass: &Pass<C, SHIFT, MOMENTS>,
+fn every_way<C: Col, const SHIFT: bool, const MOMENTS: bool, const ANCHORED: bool>(
+    pass: &Pass<C, SHIFT, MOMENTS, ANCHORED>,
     r: &[f64],
     eta: &[f64],
     w: &[f64],
@@ -764,4 +764,44 @@ fn sweep_reads_ahead_exactly_the_columns_of_a_row_split_pass() {
             "shift then moments reads both, {threads} threads, {rows} rows"
         );
     }
+}
+
+#[test]
+fn anchored_kernels_compute_their_expression_at_every_width_and_thread_count() {
+    // An anchored column standardizes as ((x - a) - d) / s. Each kernel is
+    // held to that expression, evaluated here row by row in row order:
+    // the binomial shift (delta * ((x - a) - d)) and moments, and the
+    // Gaussian score, residual update and initial scores.
+    let n = PAR_ROWS + 3 * LANES + 5;
+    let x: Vec<f64> = values(n, 21).iter().map(|v| 1e8 + v).collect();
+    let (a, d, s) = (1e8 + 0.25, -3e-9, 0.75);
+    let k = Centering { center: a, offset: d, scale: s, anchored: true };
+    let (r, eta, w) = (values(n, 22), values(n, 23), values(n, 24).iter().map(|v| v.abs() + 0.1).collect::<Vec<_>>());
+    let col = Contig::<_, true>(&x);
+    let delta = 0.375;
+    let (mut r1, mut eta1) = (r.clone(), eta.clone());
+    let mut terms = vec![0.0; n];
+    for i in 0..n {
+        let change = delta * ((x[i] - a) - d);
+        r1[i] -= change;
+        eta1[i] += change;
+        terms[i] = w[i] * r1[i];
+    }
+    let pass = Pass::shift_anchored(&col, delta, a, d);
+    for (name, sums, r2, eta2) in every_way(&pass, &r, &eta, &w) {
+        assert_eq!(sums.wr.to_bits(), ordered_sum(&terms).to_bits(), "{name}");
+        assert_eq!((bits_of(&r2), bits_of(&eta2)), (bits_of(&r1), bits_of(&eta1)), "{name}");
+    }
+    // serial moments and score, in row order
+    let (mut xwr, mut wxx, mut score) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let z = ((x[i] - a) - d) / s;
+        xwr += z * w[i] * r[i];
+        wxx += w[i] * z * z;
+        score += z * r[i];
+    }
+    let nf = n as f64;
+    let (m1, m2) = centered_moments(&col, &r, &w, &k, nf);
+    assert_eq!((m1.to_bits(), m2.to_bits()), (xwr.to_bits(), (wxx / nf).to_bits()));
+    assert_eq!(standardized_score(&col, &r, seqsum(&r), &k, nf).to_bits(), (score / nf).to_bits());
 }

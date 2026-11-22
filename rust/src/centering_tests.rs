@@ -218,3 +218,58 @@ fn the_variance_fixture_at_the_product_and_test_targets() {
         assert_eq!((k.center, k.offset, k.anchored), (0.0, 0.0, false));
     }
 }
+
+/// Generated columns over magnitudes, spreads, sizes and shapes, including
+/// near the cutoff and far from zero.
+fn generated_columns() -> Vec<Vec<f64>> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let bases = [0.0, 1.0, 1e-6, 1e3, 1e5, 1e8, 2f64.powi(29), 2f64.powi(31), 2f64.powi(50), 2f64.powi(53), 1e300];
+    let spreads = [1e-7, 1e-6, 1.1e-6, 1.0, 1e3];
+    let mut out = vec![];
+    for _ in 0..10_000 {
+        let base = bases[(next() % bases.len() as u64) as usize];
+        let spread = spreads[(next() % spreads.len() as u64) as usize];
+        let n = 2 + (next() % 300) as usize;
+        let ulps = next() % 2 == 0;
+        out.push(
+            (0..n)
+                .map(|_| {
+                    let k = (next() % 81) as f64 - 40.0;
+                    if ulps && base != 0.0 {
+                        base + k * base * f64::EPSILON
+                    } else {
+                        base + spread * ((next() >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * k.signum()
+                    }
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+#[test]
+fn audited_ordinary_implies_the_same_two_stage_bits() {
+    // The proof review's property: wherever the audited ladder certifies
+    // Ordinary, the two-stage one returns Ordinary with the same center and
+    // scale bits (main's), by the cheap test or by its retry.
+    let (audited, cheap) =
+        (Controls { cheap: false, ..Controls::default() }, Controls { cheap: true, ..Controls::default() });
+    let mut ordinary = 0;
+    for values in generated_columns() {
+        let (route, k, _, _) = standardize(&values, &audited);
+        if route != Route::Ordinary {
+            continue;
+        }
+        ordinary += 1;
+        let (two_route, two, _, _) = standardize(&values, &cheap);
+        assert_eq!(two_route, Route::Ordinary, "{values:?}");
+        assert_eq!((two.center.to_bits(), two.scale.to_bits()), (k.center.to_bits(), k.scale.to_bits()));
+    }
+    assert!(ordinary > 1000, "too few Ordinary columns generated: {ordinary}");
+}
