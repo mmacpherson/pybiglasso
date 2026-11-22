@@ -288,9 +288,19 @@ fn trace_fit<D: Design>(fit: &Fit<'_, D>, controls: Option<&Controls>, rec: &mut
     rec.section("kernel z");
     let mut residual = Rows::new(fit.x.nrow(), 0.0);
     update_blocked(&column, &mut residual, fit.mask, -1.0, &s.centering);
+    // Each row's operations as the kernel's expression states them, then
+    // the kernel's own result, which must be the last division's: the
+    // kernel runs in SIMD registers, where no event can be emitted, so its
+    // operations are evaluated here in scalar form beside it.
+    let k = s.centering;
     let mut hint = 0;
     for i in (0..fit.x.nrow()).filter(|&i| fit.fits(i)) {
         let x = column.at_seq(i, &mut hint);
+        let mut h = rn(rec, "kernel: x - center", Op::Sub, x, k.center);
+        if k.anchored {
+            h = rn(rec, "kernel: - offset", Op::Sub, h, k.offset);
+        }
+        rn(rec, "kernel: / scale", Op::Div, h, k.scale);
         rec.push("kernel z", "kernel", &format!(r#","x":{},"z":{}"#, bits(x), bits(residual[i])));
     }
 }
