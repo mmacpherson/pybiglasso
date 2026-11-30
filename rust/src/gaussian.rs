@@ -188,7 +188,7 @@ pub(super) fn update_blocked<C: Col>(
     k: &Centering,
 ) -> f64 {
     // ANCHORED: z = ((x - center) - offset) / scale, one more subtraction
-    // per row; otherwise (x - center) / scale, as before anchoring existed.
+    // per row; otherwise (x - center) / scale.
     struct Op<'a, C, const ANCHORED: bool> {
         column: &'a C,
         residual: &'a mut [f64],

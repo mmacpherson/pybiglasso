@@ -526,9 +526,12 @@ with a comment beginning "Differs from R biglasso".
   without a warning; in our tests some scales came out as NaN. pybiglasso
   computes these columns' moments from centered values, and in default mode
   certifies each column's standardization (see "Certified centering" below).
-  Even a well-centered fit can lose precision when its intercept is
-  expressed on X's raw scale, which is why default-mode predictions use the
-  centered form (see "Predictions" below).
+  In `r_compatible=True`, on uncertified fallback columns, or in unchecked
+  fits, pybiglasso warns when a column is too far from zero to center
+  precisely in float64; subtracting a reference value such as each column's
+  minimum before fitting avoids the loss. Even a well-centered fit can lose
+  precision when its intercept is expressed on X's raw scale, which is why
+  default-mode predictions use the centered form (see "Predictions" below).
 - **Predictions (default mode).** R predicts from the coefficients and
   intercept on X's raw scale, `X %*% beta + a0`. pybiglasso's default mode
   evaluates the same model in centered form: `centered_intercept` plus each
@@ -565,17 +568,18 @@ with a comment beginning "Differs from R biglasso".
      certified, the column keeps that anchored standardization, and the fit
      warns, naming the check that failed.
   5. If no candidate can be formed (sums too large to check, or a spread
-     too close to the cutoff), the column keeps the standardization it used
-     before these certificates existed, and the fit warns.
+     too close to the cutoff), the column keeps the uncertified column-sum
+     center and centered RMS scale, and the fit warns.
 
   The two targets hold for every certified column. They aren't promised
   for a column under step 4 or 5, or for a fit without the default
   floating-point environment (round to nearest, subnormals kept), which is
-  checked on every thread. Such a fit proceeds without certificates, as
-  before. The check first uses the column's ordinary sums, and rereads the
+  checked on every thread. Such a fit proceeds without certificates. The
+  check first uses the column's ordinary sums, and rereads the
   column for compensated sums only when that is inconclusive. Which
   columns are used, and the structural rejections (nonfinite values, values
-  too large to standardize, no varying feature), are decided as before.
+  too large to standardize, no varying feature), are decided from the
+  uncertified column-sum center and centered RMS scale.
   Whether a score-dependent automatic grid is representable can differ (see
   "First lambda" below). [docs/centering.md](docs/centering.md) gives the
   arithmetic. `r_compatible=True` keeps the first center and scale.

@@ -111,7 +111,7 @@ def far_columns():
 # Fails on main, observed: main predicts with the raw pair, which on these
 # constructions exceeds the bound by up to 2.2e-8, 0.15 and 0.077.
 @pytest.mark.parametrize("name", list(far_columns()))
-def test_far_but_ordinary_columns_predict_within_the_forward_bound(name):
+def test_far_columns_predict_within_the_forward_bound(name):
     X, y = far_columns()[name]
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # an ordinary fit: no imprecise-center warning
@@ -421,8 +421,9 @@ def test_gaussian_intercept_stationarity_for_unrepresentable_means():
     X, k = unrepresentable_mean_column()
     y = k[:, 0] - 0.5 * k[:, 1] + np.random.default_rng(11).standard_normal(len(k))
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+        warnings.simplefilter("error")
         path = bl.biglasso(X, y, family="gaussian", lambdas=[0.05], eps=1e-14)
+    assert path.anchored.all()
     assert path.coef.nnz == X.shape[1]
     response = list(map(Fraction, y))
     residual_mean = sum(

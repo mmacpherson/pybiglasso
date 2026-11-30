@@ -261,9 +261,9 @@ fn generated_columns() -> Vec<Vec<f64>> {
 
 #[test]
 fn audited_ordinary_implies_the_same_two_stage_bits() {
-    // The proof review's property: wherever the audited ladder certifies
-    // Ordinary, the two-stage one returns Ordinary with the same center and
-    // scale bits (main's), by the cheap test or by its retry.
+    // Wherever the audited ladder certifies Ordinary, the two-stage one
+    // returns Ordinary with the same baseline center and scale bits, by the
+    // cheap test or by its retry.
     let (audited, cheap) =
         (Controls { cheap: false, ..Controls::default() }, Controls { cheap: true, ..Controls::default() });
     let mut ordinary = 0;
@@ -352,13 +352,13 @@ fn standardize_generated<F: Fn(usize) -> f64 + Sync>(
 
 #[test]
 fn a_cheap_miss_keeps_the_audited_ordinary_route_and_bits() {
-    // The proof review's two inputs, where going straight from a cheap miss
-    // to Rescaled would change a fit: 10^8 alternating +-1.1 would take the
-    // compensated scale 0x1.199999999999ap+0 in place of main's; 2 * 10^8
-    // rows (+a, -a, then alternating +-b) would take Legacy, its compensated
-    // scale being below the cutoff. The audited Ordinary test accepts main's
-    // scale, whose bits the review gives: after a cheap miss in the first,
-    // and directly in the second, which is above the cheap range.
+    // Two inputs where going straight from a cheap miss to Rescaled would
+    // change a fit: 10^8 alternating +-1.1 would take the compensated scale
+    // 0x1.199999999999ap+0 in place of the baseline scale; 2 * 10^8 rows
+    // (+a, -a, then alternating +-b) would take Legacy, its compensated scale
+    // being below the cutoff. The audited Ordinary test accepts the baseline
+    // scale: after a cheap miss in the first, and directly in the second,
+    // which is above the cheap range.
     let a = hex(0x47ae1440ac1e6, -7);
     let b = hex(0x4000000000000, -33);
     let cases: [(Generated<RowValues>, f64); 2] = [

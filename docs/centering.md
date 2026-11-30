@@ -149,7 +149,7 @@ can't be swept safely makes the fit gather its rows instead.
 
 A column's standardization is chosen in this order:
 
-1. **Main's standardization, unchanged.** Pass 1 computes a serial sum and
+1. **Baseline standardization.** Pass 1 computes a serial sum and
    its mean c. Pass 2 computes the serial sums of e and e² about c. If the
    measured standardized mean exceeds 10^-6 (call this P111), one corrected
    center replaces c and a third pass recomputes the sums. P111 can hold
@@ -169,8 +169,8 @@ A column's standardization is chosen in this order:
    - F_lo = L(Q / U(1 + γ)) and F_hi = U(Q / H);
    - steps 3 and 5–7 and the acceptance test are unchanged.
 
-   It passes when B ≤ τ and s is certified. The center and scale are main's,
-   bit for bit. Above the chosen cutoff of 180,143,968 rows, pass 2 gathers
+   It passes when B ≤ τ and s is certified. The center and scale are the
+   baseline ones, bit for bit. Above the chosen cutoff of 180,143,968 rows, pass 2 gathers
    the compensated sums directly. The cheap variance test provably fails
    for every n ≥ 180,143,977, and the eight counts in between aren't
    classified.
@@ -190,7 +190,7 @@ A column's standardization is chosen in this order:
    interval where one was formed.
 6. **Legacy.** If an added sum or an anchored pass is nonfinite, or a
    repaired scale is unusable (nonfinite, or at most 10^-6), the column
-   keeps main's standardization from step 1. The fit warns that it is
+   keeps the baseline standardization from step 1. The fit warns that it is
    standardized without certified centering, and gives which reason applies.
 
 **The two Ordinary tests.** The cheap test and the compensated retry are
@@ -210,20 +210,23 @@ Kernels treat an anchored column as anchored everywhere:
 - the screening cache keeps no cross-epoch certificate for it, though an
   exact score from the same residual epoch is reused.
 
-Every other column keeps its old kernels.
+Every other column keeps the unanchored kernels (ordinary binomial coordinate
+shifts multiply by `fl(shift / s) * e`, which matches the certificate's
+`fl(e / s)` to within ~2u relative and is re-centered by the IRLS intercept
+update).
 
 ### Fitted-row passes per column
 
 | Route | Passes |
 |---|---|
-| Dropped (main's cutoff), or Ordinary by the cheap test | 2 |
-| Dropped after main's correction pass | 3 |
+| Dropped (baseline cutoff), or Ordinary by the cheap test | 2 |
+| Dropped after the baseline correction pass | 3 |
 | Ordinary after a reread, or Rescaled | 3 |
-| Anchored, without / with main's correction pass | 4 / 5 |
+| Anchored, without / with the baseline correction pass | 4 / 5 |
 | Re-anchored or warned | one more |
 | Legacy | the passes spent, at most 6 |
 | More than 180,143,968 rows | as above, with no reread: the compensated sums come with pass 2 |
-| Compatibility mode, or an unchecked fit | 2, or 3 with main's correction |
+| Compatibility mode, or an unchecked fit | 2, or 3 with the baseline correction |
 
 No standardized copy of X is made. A column's state is a few numbers.
 

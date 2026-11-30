@@ -24,7 +24,7 @@ TAU = Fraction(1e-8)
 SCALE_MIN = 1e-6
 ORDINARY, RESCALED, ANCHORED, REANCHORED, WARNED, LEGACY, DROPPED, UNCHECKED = range(8)
 CERTIFIED = {ORDINARY, RESCALED, ANCHORED, REANCHORED}
-SUMS = "their sums are too large for it to be checked"
+SUMS = "their sums are too large for them to be checked"
 SPREAD = "their spread is too close to the minimum usable scale"
 IMPRECISE = "too far from zero, relative to their spread"
 
@@ -108,7 +108,7 @@ def standardized(path, X, j, rows=None):
     return h / path.scale[j]
 
 
-# Fixtures from the proof review ---------------------------------------------
+# Boundary and edge-case fixtures --------------------------------------------
 
 A = float.fromhex("0x1.6a09e667f3bccp+511")
 FIXTURE_A = [A, -A] + [2.0**484, -(2.0**484)] * 32
@@ -179,8 +179,6 @@ def test_eligibility_follows_mains_final_scale(column, family, routes):
     )
 
 
-# Fails at the frozen review commit, which reported this as an imprecise
-# center and advised subtracting the minimum.
 @pytest.mark.parametrize("family", ["gaussian", "binomial"])
 def test_an_uncertified_anchor_warns_for_itself(family, routes):
     # [a, -a] alone: the center and offset are exactly 0 and the
@@ -217,6 +215,25 @@ def test_uncertified_anchor_warnings_print_stored_values():
     assert _inconclusive(nan, nan, nan, False, False) == (
         "its standardized mean couldn't be bounded, and its variance couldn't be enclosed"
     )
+
+
+def test_uncertified_anchor_warnings_are_grouped_and_capped(routes):
+    X = np.asfortranarray(np.tile(np.array([[A], [-A]]), (1, 7)))
+    names = [f"f{i}" for i in range(7)]
+    _, messages = fit(
+        X, np.array([0.0, 1.0]), "gaussian", lambdas=[2.0], feature_names=names
+    )
+    assert list(routes[-1]) == [WARNED] * 7
+    anchor = [
+        m for m in messages if "centered about an anchor without a certificate" in m
+    ]
+    assert len(anchor) == 1, messages
+    assert anchor[0].startswith("7 columns of X are centered about an anchor")
+    for name in names[:5]:
+        assert name in anchor[0]
+    for name in names[5:]:
+        assert name not in anchor[0]
+    assert "and 2 more" in anchor[0]
 
 
 def test_fixture_d_the_null_score_makes_the_automatic_grid_unrepresentable():
@@ -349,8 +366,8 @@ def test_routes_are_independent_of_threads(routes):
 # Acceptance: the same columns used, the same rejections, as main ------------
 
 
-def main_decision(X, lambdas_given):
-    """Main's structural decision for a Gaussian fit: an error message, or
+def main_decision(X):
+    """Baseline structural decision for a Gaussian fit: an error message, or
     the set of columns used."""
     columns = [list(map(float, X[:, j])) for j in range(X.shape[1])]
     if any(not math.isfinite(v) for c in columns for v in c):
@@ -364,8 +381,8 @@ def main_decision(X, lambdas_given):
     return frozenset(used)
 
 
-# The one exemption, by ruling: whether a score-dependent automatic grid is
-# representable can differ from main (the null-residual score is one cause).
+# Score-dependent automatic grid representability can differ from baseline
+# (for example, when default mode scores against the null residual).
 SCORE_DEPENDENT = "The automatic lambda grid must be finite"
 
 bases = st.sampled_from(
@@ -404,15 +421,15 @@ def test_acceptance_matches_main(cols, lambdas_given):
     n = min(map(len, cols))
     X = np.asfortranarray(np.column_stack([c[:n] for c in cols]))
     y = np.arange(n, dtype=float)
-    expected = main_decision(X, lambdas_given)
+    expected = main_decision(X)
     kwargs = {"lambdas": [0.1]} if lambdas_given else {"nlambda": 3}
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             path = bl.biglasso(X, y, family="gaussian", **kwargs)
     except ValueError as error:
-        # exempt only what the ruling exempts: an automatic grid, on an input
-        # main's structural decisions would have entered
+        # exempt only a score-dependent automatic grid on an input that
+        # baseline structural decisions would have accepted
         if not lambdas_given and isinstance(expected, frozenset):
             if str(error).startswith(SCORE_DEPENDENT):
                 return
@@ -508,6 +525,35 @@ def test_binomial_lambda_max_is_the_null_gradient(alpha):
     assert abs(Fraction(path.lambdas[0]) - target) <= tolerance
 
 
+@pytest.mark.parametrize("alpha", [1.0, 0.5])
+def test_anchored_binomial_lambda_max_is_the_null_gradient(alpha, routes):
+    rng = np.random.default_rng(20261130)
+    n = 120
+    k = rng.integers(0, 4, size=(n, 2))
+    while (k.mean(axis=0) * 4 % 4 == 0).any():
+        k = rng.integers(0, 4, size=(n, 2))
+    X = np.asfortranarray(2.0**54 + 4.0 * k)
+    y = (k[:, 0] + rng.standard_normal(n) > 1.5).astype(float)
+    factors = [2.0, 1.0]
+    path, messages = fit(
+        X,
+        y,
+        "binomial",
+        alpha=alpha,
+        penalty_factor=factors,
+        lambda_log_scale=False,
+        nlambda=3,
+    )
+    assert path.anchored.all() and not messages
+    assert set(routes[-1]) <= {ANCHORED, REANCHORED}
+    columns = [list(map(Fraction, standardized(path, X, j))) for j in range(X.shape[1])]
+    p0 = Fraction(int(y.sum()), len(y))
+    null = [Fraction(v) - p0 for v in y]
+    target, allowance = first_lambda_target(columns, alpha, factors, null)
+    tolerance = allowance + 4 * U * target
+    assert abs(Fraction(path.lambdas[0]) - target) <= tolerance
+
+
 def test_compatibility_mode_scores_the_first_lambda_against_y():
     X, y = null_gradient_data()
     factors = [1.0, 2.0, 1.0]
@@ -537,8 +583,8 @@ def grid_cases():
 
 
 def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, monkeypatch):
-    # The proof review replayed this grid's inputs independently: every
-    # used column passes the cheap Ordinary test, so none is reread.
+    # Every used column in the comparison grid passes the cheap Ordinary test,
+    # so none is reread.
     from support import rcompare
 
     seen = []

@@ -313,7 +313,7 @@ impl<D: Design> Fit<'_, D> {
         // made once for the whole fit, on every worker.
         let supported =
             !self.params.r_compatible && centering::in_domain(self.n_fit) && gaussian_bound::pool_arithmetic_ok();
-        // native tests can force main's path in a supported environment
+        // native tests can force the uncertified baseline path in a supported environment
         #[cfg(test)]
         let supported = supported && std::env::var_os("PYBIGLASSO_TEST_UNSUPPORTED").is_none();
         let controls = supported.then_some(controls);
@@ -321,7 +321,7 @@ impl<D: Design> Fit<'_, D> {
             .into_par_iter()
             .map(|j| self.standardize_column(&self.x.col(j), controls, &mut NoTrace))
             .collect();
-        // Rejections see main's own values only, in main's order.
+        // Rejections see the baseline values only, in baseline order.
         if columns.iter().any(|c| c.nonfinite) {
             return Err("X must contain only finite values (no NaN or infinity) in the rows used for fitting.".into());
         }
@@ -330,7 +330,7 @@ impl<D: Design> Fit<'_, D> {
         }
         let imprecise = (columns.iter().enumerate())
             .filter(|(_, c)| match c.route {
-                // main's warning, wherever main's arithmetic stands
+                // baseline warning, wherever the uncertified standardization stands
                 Route::Unchecked | Route::Legacy => {
                     c.main.scale > SCALE_MIN && (c.center_error / c.main.scale).abs() > CENTER_ERROR_MAX
                 }
@@ -499,6 +499,7 @@ impl<D: Design> Fit<'_, D> {
         self.for_each_fitted(c, |v| {
             let before = sums;
             let d = v - center;
+            // d.powi(2) lowers to a single fmul (fl(e * e) in the certificate model).
             sums.squares += d.powi(2);
             sums.deviations += d;
             if t.traced() {

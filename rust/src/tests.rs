@@ -774,10 +774,10 @@ fn anchored_kernels_compute_their_expression_at_every_width_and_thread_count() {
     // (shift / s) * ((x - a) - d)), and the moments, Gaussian score and
     // initial scores use z.
     //
-    // The proof review's witness: x cycles 2^53, 2^53, 2^53 + 2, anchored at
-    // 2^53 with d = RN(2/3) and s = sqrt(RN(RN(4/3) - RN(d^2))). For a low
-    // row and shift 0.7 the change is -0x1.fadaa8f7eed50p-2, where the
-    // divided shift would give -0x1.fadaa8f7eed51p-2.
+    // Witness: x cycles 2^53, 2^53, 2^53 + 2, anchored at 2^53 with
+    // d = RN(2/3) and s = sqrt(RN(RN(4/3) - RN(d^2))). For a low row and
+    // shift 0.7 the change is -0x1.fadaa8f7eed50p-2, where the divided shift
+    // would give -0x1.fadaa8f7eed51p-2.
     let n = PAR_ROWS + 3 * LANES + 5;
     let base = 2f64.powi(53);
     let x: Vec<f64> = (0..n).map(|i| if i % 3 == 2 { base + 2.0 } else { base }).collect();

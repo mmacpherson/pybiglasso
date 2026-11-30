@@ -434,18 +434,35 @@ def _assemble_path(results, data, alpha, family, r_compatible):
         )
 
     reasons = {
-        "sums": "their sums are too large for it to be checked",
+        "sums": "their sums are too large for them to be checked",
         "spread": "their spread is too close to the minimum usable scale to "
         "standardize with certified centering",
     }
-    for j, bound, low, high, mean_ok, variance_ok in results.pop("inconclusive", []):
-        warnings.warn(
-            f"Column {data.feature_names[j]} of X is centered about an anchor "
-            f"without a certificate: {_inconclusive(bound, low, high, mean_ok, variance_ok)}. "
-            "The fit uses that centering, which may not meet the 1e-8 accuracy "
-            "targets.",
-            stacklevel=3,
-        )
+    if inconclusive := results.pop("inconclusive", []):
+        if len(inconclusive) == 1:
+            j, bound, low, high, mean_ok, variance_ok = inconclusive[0]
+            warnings.warn(
+                f"Column {data.feature_names[j]} of X is centered about an anchor "
+                f"without a certificate: {_inconclusive(bound, low, high, mean_ok, variance_ok)}. "
+                "The fit uses that centering, which may not meet the 1e-8 accuracy "
+                "targets.",
+                stacklevel=3,
+            )
+        else:
+            details = "; ".join(
+                f"{data.feature_names[j]} ({_inconclusive(bound, low, high, mean_ok, variance_ok)})"
+                for j, bound, low, high, mean_ok, variance_ok in inconclusive[:5]
+            )
+            more = (
+                f"; and {len(inconclusive) - 5} more" if len(inconclusive) > 5 else ""
+            )
+            warnings.warn(
+                f"{len(inconclusive)} columns of X are centered about an anchor "
+                f"without a certificate: {details}{more}. "
+                "The fit uses that centering, which may not meet the 1e-8 accuracy "
+                "targets.",
+                stacklevel=3,
+            )
     for reason, columns in results.pop("uncertified", {}).items():
         if columns:
             names = ", ".join(data.feature_names[index] for index in columns[:5])

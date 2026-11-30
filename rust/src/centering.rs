@@ -164,13 +164,13 @@ pub(crate) enum Route {
     Reanchored = 3,
     /// Anchored about the second anchor without a certificate; warned
     AnchoredWarned = 4,
-    /// Main's arithmetic, #111 included, because the certificate can't be
-    /// formed; warned
+    /// Baseline standardization (including single-pass recentering), because
+    /// the certificate can't be formed; warned
     Legacy = 5,
-    /// Not used: main's final scale is at most SCALE_MIN
+    /// Not used: baseline scale is at most SCALE_MIN
     Dropped = 6,
-    /// Main's arithmetic, unwarned: compatibility mode, a fit outside the
-    /// floating-point model, or a column the fit rejects
+    /// Baseline standardization, unwarned: compatibility mode, a fit outside
+    /// the floating-point model, or a column the fit rejects
     Unchecked = 7,
 }
 
@@ -256,10 +256,9 @@ impl Centering {
 
 /// Whether a repaired candidate scale (Rescaled, Anchored or re-anchored) is
 /// unusable: nonfinite, nonpositive or at most SCALE_MIN. Such a column takes
-/// Legacy, so the repair never changes which columns are used (rev3
-/// addendum A4, with ruling R1 of the proof review: no variance comparison is
-/// added, since a certified scale just above the cutoff can stand for an
-/// exact standard deviation on either side of it).
+/// Legacy so the repair never changes which columns are used (no variance
+/// comparison is added, since a certified scale just above the cutoff can
+/// stand for an exact standard deviation on either side of it).
 fn unusable(scale: f64) -> bool {
     !scale.is_finite() || scale <= SCALE_MIN
 }
@@ -414,10 +413,10 @@ fn variance_tail<T: Trace>(
     ordered.then_some((v_lo, v_hi))
 }
 
-/// The cheap Ordinary certificate's inputs: today's serial sums about the
+/// The cheap Ordinary certificate's inputs: the baseline serial sums about the
 /// first center c, D of e = fl(x - c) and Q of fl(e * e), verbatim, and the
 /// added serial sum A of |e|. Their bounds come from ORO (2.4) in place of
-/// Sum2's Prop. 4.5 (the cheaper-Ordinary ruling of the proof review).
+/// Sum2's Prop. 4.5.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Naive {
     pub(super) n: usize,
@@ -431,11 +430,10 @@ impl Naive {
         self.d.is_finite() && self.q.is_finite() && self.a.is_finite()
     }
 
-    /// The cheap mean bound B and variance interval, in the ruling's
-    /// staging: H, S_bar, r, A1, u S_bar, nu, B; w, SX, M; then
-    /// F_lo = L(Q / U(1 + G)), F_hi = U(Q / H), and Lemma C's steps 3 and
-    /// 5-7 unchanged. Either is None where unavailable: a miss, never a
-    /// reason for Legacy.
+    /// The cheap mean bound B and variance interval, staged as H, S_bar, r,
+    /// A1, u S_bar, nu, B; w, SX, M; then F_lo = L(Q / U(1 + G)),
+    /// F_hi = U(Q / H), and Lemma C's steps 3 and 5-7 unchanged. Either is
+    /// None where unavailable: a miss, never a reason for Legacy.
     pub(super) fn bounds<T: Trace>(&self, s: f64, t: &mut T) -> (Option<f64>, Option<(f64, f64)>) {
         let Some((g, _)) = gamma(self.n, t) else { return (None, None) };
         t.section("cheap bounds");
@@ -564,8 +562,8 @@ impl Moments {
     }
 
     /// Lemma D: a bound on |mean fl(fl(g - d) / s)| for this pass about an
-    /// anchor, d = fl(res / n), in the proof review's stages G2, N, T, R, H,
-    /// J, B. None where it can't be formed.
+    /// anchor, d = fl(res / n), staged as G2, N, T, R, H, J, B. None where it
+    /// can't be formed.
     pub(super) fn anchored_mean_bound<T: Trace>(&self, d: f64, s: f64, t: &mut T) -> Option<f64> {
         if !s.is_finite() || s <= 0. || !d.is_finite() {
             return None;
@@ -634,12 +632,11 @@ fn certified<T: Trace>(sigma: f64, interval: Option<(f64, f64)>, tau: f64, t: &m
     ok
 }
 
-/// The row counts for which Ordinary is first tested from today's naive
-/// sums (the cheaper-Ordinary ruling of the proof review): from 2 rows to
-/// 180,143,968, inclusive, the chosen dispatch cutoff and an attainable
-/// range. The cheap variance test provably fails for every n >= 180,143,977
-/// (the counts in between aren't classified); above the cutoff pass 2 gathers
-/// the compensated sums at once.
+/// The row counts for which Ordinary is first tested from the baseline naive
+/// sums: from 2 rows to 180,143,968, inclusive, the chosen dispatch cutoff and
+/// an attainable range. The cheap variance test provably fails for every
+/// n >= 180,143,977 (the counts in between aren't classified); above the
+/// cutoff pass 2 gathers the compensated sums at once.
 pub(crate) const CHEAP_ROWS: std::ops::RangeInclusive<usize> = 2..=180_143_968;
 
 /// Which checks a native test forces to fail, and its target: the ladder's
@@ -741,7 +738,7 @@ impl<D: Design> Fit<'_, D> {
     }
 
     /// The selection ladder for a used column of a supported fit
-    /// ("Selection" in docs/centering.md); `main` is main's own final
+    /// ("Selection" in docs/centering.md); `main` is the baseline
     /// standardization of it, whose scale is above SCALE_MIN.
     pub(super) fn select<C: Col, T: Trace>(
         &self,
