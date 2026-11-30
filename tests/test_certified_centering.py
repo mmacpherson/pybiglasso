@@ -445,15 +445,14 @@ def gamma(k):
     return k * U / (1 - k * U)
 
 
-def first_lambda_target(path, X, y, alpha, factors, residual):
+def first_lambda_target(columns, alpha, factors, residual):
     """max_j |sum z_j r| / n / (alpha pf_j) exactly, on the kernels' z, and
     an allowance for the centered score kernel's rounding: the rounded
     residual, each product, the serial sum and the division (gamma_{n+3}),
     and the rounded null probability."""
-    n = len(y)
+    n = len(residual)
     target, allowance = Fraction(0), Fraction(0)
-    for j, pf in enumerate(factors):
-        z = list(map(Fraction, standardized(path, X, j)))
+    for z, pf in zip(columns, factors, strict=True):
         score = abs(sum(zi * ri for zi, ri in zip(z, residual, strict=True))) / n
         size = sum(map(abs, z))
         weighted = sum(abs(zi) * abs(ri) for zi, ri in zip(z, residual, strict=True))
@@ -464,13 +463,25 @@ def first_lambda_target(path, X, y, alpha, factors, residual):
     return target, allowance
 
 
+def ordinary_score_columns(path, X, *, compatible=False):
+    """Replay the ordinary standardization and check it against the fit."""
+    columns = []
+    for j, x in enumerate(X.T):
+        values = x.tolist()
+        center, scale, _ = main_standardize(values, compatible=compatible)
+        assert (path.center[j], path.scale[j]) == (center, scale)
+        assert abs(center) > 100 * scale  # the score uses centered products
+        columns.append([Fraction((v - center) / scale) for v in values])
+    return columns
+
+
 # Fails on main: main scores the first lambda against y, which adds ybar
 # times each standardized mean; the precondition below checks, exactly,
 # that this exceeds the allowance tenfold.
 @pytest.mark.parametrize("alpha", [1.0, 0.5])
 def test_binomial_lambda_max_is_the_null_gradient(alpha):
     X, y = null_gradient_data()
-    factors = [1.0, 2.0, 1.0]
+    factors = [2.0, 1.0, 2.0]
     path, messages = fit(
         X,
         y,
@@ -482,17 +493,18 @@ def test_binomial_lambda_max_is_the_null_gradient(alpha):
     )
     assert not path.anchored.any() and not messages
     # the columns keep a measurable standardized mean, within the target
-    for j in range(3):
-        mean = abs(sum(map(Fraction, standardized(path, X, j)))) / len(y)
+    columns = ordinary_score_columns(path, X)
+    for z in columns:
+        mean = abs(sum(z)) / len(y)
         assert 0 < mean <= TAU
     p0 = Fraction(int(y.sum()), len(y))
     null = [Fraction(v) - p0 for v in y]
-    target, allowance = first_lambda_target(path, X, y, alpha, factors, null)
-    against_y, _ = first_lambda_target(
-        path, X, y, alpha, factors, list(map(Fraction, y))
-    )
+    target, allowance = first_lambda_target(columns, alpha, factors, null)
+    against_y, _ = first_lambda_target(columns, alpha, factors, list(map(Fraction, y)))
+    unweighted, _ = first_lambda_target(columns, alpha, [1.0] * 3, null)
     tolerance = allowance + 4 * U * target
     assert abs(against_y - target) > 10 * tolerance
+    assert unweighted - target > 10 * tolerance
     assert abs(Fraction(path.lambdas[0]) - target) <= tolerance
 
 
@@ -508,8 +520,9 @@ def test_compatibility_mode_scores_the_first_lambda_against_y():
         nlambda=3,
         r_compatible=True,
     )
+    columns = ordinary_score_columns(path, X, compatible=True)
     target, allowance = first_lambda_target(
-        path, X, y, 1.0, factors, list(map(Fraction, y))
+        columns, 1.0, factors, list(map(Fraction, y))
     )
     assert abs(Fraction(path.lambdas[0]) - target) <= allowance + 4 * U * target
 

@@ -455,3 +455,50 @@ fn uncertified_anchor_warnings_print_stored_values() {
         "its standardized mean couldn't be bounded, and its variance couldn't be enclosed"
     );
 }
+
+#[cfg(feature = "python")]
+mod rational_bounds {
+    use super::*;
+    use pyo3::{prelude::*, types::PyDict};
+
+    #[pyfunction]
+    fn bounds(py: Python<'_>, values: Vec<f64>, point: f64, scale: f64) -> PyResult<Bound<'_, PyDict>> {
+        let mut sums = Accumulators::default();
+        let (mut d, mut q, mut a) = (0.0, 0.0, 0.0);
+        for x in &values {
+            let e = x - point;
+            sums.add(e, &mut NoTrace);
+            d += e;
+            q += e * e;
+            a += e.abs();
+        }
+        let moments = sums.moments(values.len(), &mut NoTrace);
+        assert!(moments.finite());
+        let naive = Naive { n: values.len(), d, q, a };
+        let (cheap_mean, cheap_variance) = naive.bounds(scale, &mut NoTrace);
+        let (offset, anchored_scale) = moments.anchored_scale(&mut NoTrace);
+        let result = PyDict::new(py);
+        result.set_item("cheap_mean", cheap_mean)?;
+        result.set_item("cheap_variance", cheap_variance)?;
+        result.set_item("mean", moments.mean_bound(scale, &mut NoTrace))?;
+        result.set_item("variance", moments.variance(&mut NoTrace))?;
+        result.set_item("offset", offset)?;
+        result.set_item("anchored_scale", anchored_scale)?;
+        result.set_item("anchored_mean", moments.anchored_mean_bound(offset, anchored_scale, &mut NoTrace))?;
+        Ok(result)
+    }
+
+    #[test]
+    fn exact_mean_and_variance_are_enclosed() {
+        // Check the bounds against their mathematical targets, independently
+        // of the formulas used to construct the bounds or select a route.
+        Python::initialize();
+        Python::attach(|py| {
+            let native = pyo3::types::PyModule::new(py, "centering_native").unwrap();
+            native.add_function(wrap_pyfunction!(bounds, &native).unwrap()).unwrap();
+            let code = std::ffi::CString::new(include_str!("../../tests/support/centering_bounds.py")).unwrap();
+            let audit = pyo3::types::PyModule::from_code(py, &code, c"centering_bounds", c"centering_bounds").unwrap();
+            audit.getattr("audit").unwrap().call1((native,)).unwrap();
+        });
+    }
+}

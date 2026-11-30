@@ -423,36 +423,29 @@ def test_gaussian_intercept_stationarity_for_unrepresentable_means():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         path = bl.biglasso(X, y, family="gaussian", lambdas=[0.05], eps=1e-14)
+    assert path.coef.nnz == X.shape[1]
+    response = list(map(Fraction, y))
     residual_mean = sum(
-        (
-            Fraction(float(v)) - e
-            for v, e in zip(y, exact_centered(path, X, 0), strict=True)
-        ),
+        (v - e for v, e in zip(response, exact_centered(path, X, 0), strict=True)),
         Fraction(0),
     ) / len(y)
-    # The target after anchored centering: tau = 1e-8 standardized units per
-    # unit of standardized slope, plus the rounding of ybar itself and an
-    # allowance for the residual updates' rounding, in y's units.
-    beta = abs(path.coef.toarray()[:, 0] * path.scale)
-    ybar = Fraction(float(path.centered_intercept[0]))
-    exact_mean = sum(map(Fraction, map(float, y)), Fraction(0)) / len(y)
-    z_max = max(
-        abs(Fraction(float(x)) - Fraction(float(path.center[j])))
-        / Fraction(float(path.scale[j]))
-        for j in range(X.shape[1])
-        for x in X[:, j]
+    # The exact fitted mean differs from the fixed intercept by at most
+    # 1e-8 standardized units per unit of standardized slope. The intercept
+    # itself is an average with at most n roundings along any summation path,
+    # including the final division.
+    slopes = sum(
+        abs(Fraction(b) * Fraction(s))
+        for b, s in zip(path.coef.toarray()[:, 0], path.scale, strict=True)
     )
-    updates = (
-        64
-        * len(y)
-        * U
-        * (
-            max(abs(Fraction(float(v)) - ybar) for v in y)
-            + sum(map(Fraction, beta)) * z_max
-        )
-    )
+    gamma_n = len(y) * U / (1 - len(y) * U)
+    # The certificate bounds the mean of rounded standardized values.
+    # Their two subtractions and division cost at most gamma_3 per term
+    # on this normal-range fixture, covered by the prediction allowance.
+    centering_roundoff = sum(forward_bound(path, X, 0)) / len(y)
     bound = (
-        Fraction(1, 10**8) * sum(map(Fraction, beta)) + abs(exact_mean - ybar) + updates
+        Fraction(1e-8) * slopes
+        + gamma_n * sum(map(abs, response)) / len(y)
+        + centering_roundoff
     )
     assert abs(residual_mean) <= bound
 
