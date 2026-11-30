@@ -20,13 +20,21 @@ def plot_coefficients(path, max_features=None):
     Returns a `seaborn.objects.Plot` for further customization.
     """
     so = _so()
-    nonzero = path.coef.toarray() != 0
-    ever = np.flatnonzero(nonzero.any(axis=1))
+    sparse_coef = path.coef
+    if not sparse_coef.has_canonical_format:
+        # Combine duplicate coefficients before deciding whether they cancel.
+        sparse_coef = sparse_coef.copy()
+        sparse_coef.sum_duplicates()
+    rows, columns = sparse_coef.nonzero()
     if max_features is not None:
-        entry = nonzero[ever].argmax(axis=1)
+        ever, row_index = np.unique(rows, return_inverse=True)
+        entry = np.full(ever.size, sparse_coef.shape[1], dtype=np.intp)
+        np.minimum.at(entry, row_index, columns)
         ever = ever[np.argsort(entry, kind="stable")[:max_features]]
-    coef = path.coef[ever, :].toarray()
-    names = np.asarray(path.feature_names, dtype=object)[ever]
+    else:
+        ever = np.unique(rows)
+    coef = sparse_coef[ever, :].toarray()
+    names = np.asarray([path.feature_names[row] for row in ever], dtype=object)
     data = dict(
         neg_log10_lambda=np.tile(-np.log10(path.lambdas), len(ever)),
         coefficient=coef.ravel(),
