@@ -114,9 +114,11 @@ tiers:
 
 No pull request runs macOS, whose runners can queue for an hour. Pushes to
 main, a weekly scheduled run (`ci-weekly.yml`) and releases run everything,
-macOS included, and `release.yml` publishes only after that run passes. A
-failed or cancelled run on main or weekly opens an issue (`ci-main-alert.yml`,
-`ci-weekly.yml`).
+macOS included, and `release.yml` publishes only after that run passes; the
+Intel macOS wheel, on the scarcest runner, skips pushes to main. Pushes to
+main share one concurrency group, so a burst of merges costs about two runs
+and the newest commit is always checked. A failed run on main or weekly
+opens an issue (`ci-main-alert.yml`, `ci-weekly.yml`).
 
 Every tier runs the hooks. The data recipes run in the full tier, and in the
 others when `docs/data.md`, `src/pybiglasso/ingest.py` or the recipe tests
