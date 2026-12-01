@@ -44,6 +44,27 @@ def routes(monkeypatch):
     return seen
 
 
+@pytest.fixture
+def route_reports(monkeypatch):
+    """Report routes, cheap certificates, and how fitted rows were read."""
+    seen = []
+    native = _rust.fit_path
+
+    def spy(*args, **kwargs):
+        result = native(*args, **kwargs)
+        seen.append(
+            (
+                result["route"].copy(),
+                result["cheap_ordinary"].copy(),
+                result["row_path"],
+            )
+        )
+        return result
+
+    monkeypatch.setattr(_rust, "fit_path", spy)
+    return seen
+
+
 def main_standardize(column, compatible=False):
     """Main's (a3ad641) center, scale and residual mean for one column, in its
     operation order: a serial sum, then the centered sums, then, in default
@@ -311,10 +332,10 @@ def test_certified_routes_meet_the_target_exactly(rows, routes):
     assert set(route) <= CERTIFIED | {DROPPED}, route
     assert not any(IMPRECISE in m or SUMS in m or SPREAD in m for m in messages)
     assert_contract(path, X, route, picked)
-    # each far column is certified anchored (named here, not observed)
+    # The subsets each preserve equal counts of the two alternating values.
     names = list(columns)
-    for name in ("2^54 + 4k", "alternating 2^50"):
-        assert route[names.index(name)] in {ANCHORED, REANCHORED}, name
+    assert route[names.index("alternating 2^50")] == ORDINARY
+    assert route[names.index("2^54 + 4k")] in {ANCHORED, REANCHORED}
 
 
 def test_certified_routes_through_storage(routes):
@@ -582,20 +603,11 @@ def grid_cases():
     return rcompare.fast_grid() + rcompare.gaussian_grid()
 
 
-def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, monkeypatch):
+def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, route_reports):
     # Every used column in the comparison grid passes the cheap Ordinary test,
     # so none is reread.
     from support import rcompare
 
-    seen = []
-    native = _rust.fit_path
-
-    def spy(*args, **kwargs):
-        result = native(*args, **kwargs)
-        seen.append((result["route"].copy(), result["cheap_ordinary"].copy()))
-        return result
-
-    monkeypatch.setattr(_rust, "fit_path", spy)
     cases = grid_cases()
     for index, case in enumerate(cases):
         data = rcompare.make_case_data(case, tmp_path / str(index))
@@ -610,12 +622,12 @@ def test_comparison_grid_columns_are_all_cheap_ordinary(tmp_path, monkeypatch):
                 penalty_factor=data["penalty_factor"],
                 row_indices=data["row_indices"],
             )
-        route, cheap = seen[-1]
+        route, cheap, _ = route_reports[-1]
         used = route != DROPPED
         assert set(route[used]) == {ORDINARY}, (case, route)
         # a cheap Ordinary column is never reread
         assert cheap[used].all() and not cheap[~used].any(), case
-    assert len(seen) == len(cases)
+    assert len(route_reports) == len(cases)
 
 
 # Stationarity on anchored columns, translation and the absorption soak -------
@@ -626,6 +638,77 @@ from support.certificates import (  # noqa: E402
     gaussian_subgradient_residual,
     subgradient_residual,
 )
+
+
+@pytest.mark.parametrize("storage", ["full", "arrow_mask", "gather"])
+@pytest.mark.parametrize("alpha", [1.0, 0.5])
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_corrected_representable_mean_is_cheap_ordinary(
+    family, alpha, storage, route_reports
+):
+    i = np.arange(64)
+    values = (2.0**50 + 2 * (i % 2)).tolist()
+    exact = list(map(Fraction, values))
+    mean = sum(exact) / len(exact)
+    variance = sum((x - mean) ** 2 for x in exact) / len(exact)
+    assert (mean, variance) == (2**50 + 1, 1)
+    assert main_standardize(values, compatible=True)[0] != mean
+    assert main_standardize(values) == (mean, 1, 0)
+    z = [x - mean for x in exact]
+    response = (
+        1.25 + np.asarray(z, dtype=float) / 2 + (i % 4 - 1) / 8
+        if family == "gaussian"
+        else np.isin(i % 8, [0, 1, 3]).astype(float)
+    )
+    values_array = np.array(values)
+    data = values_array[:, None]
+    y = response
+    picked = None
+    if storage == "arrow_mask":
+        pa = pytest.importorskip("pyarrow")
+        data = pa.table(
+            {"x": pa.chunked_array([values_array[:7], values_array[7:], [0.0] * 8])}
+        )
+        y = np.r_[response, np.zeros(8)]
+        picked = i
+    elif storage == "gather":
+        data = np.r_[values_array, np.zeros(128)][:, None]
+        y = np.r_[response, np.zeros(128)]
+        picked = i
+    factors = [2.0]
+    path, messages = fit(
+        data,
+        y,
+        family,
+        alpha=alpha,
+        penalty_factor=factors,
+        row_indices=picked,
+        lambda_log_scale=False,
+        nlambda=6,
+        eps=1e-14,
+    )
+    route, cheap, row_path = route_reports[-1]
+    assert (
+        row_path == {"full": "all", "arrow_mask": "mask", "gather": "gather"}[storage]
+    )
+    assert list(route) == [ORDINARY] and list(cheap) == [True]
+    assert not messages
+    assert (path.center[0], path.scale[0]) == (mean, 1)
+    assert not path.anchored[0] and path.center_offset[0] == 0
+    null_mean = sum(map(Fraction, response)) / len(response)
+    null = [Fraction(v) - null_mean for v in response]
+    target, _ = first_lambda_target([z], alpha, factors, null)
+    # All products, sums and divisions in the first score are exact dyadics.
+    assert Fraction(path.lambdas[0]) == target > 0
+    assert path.coef.nnz
+    Z = np.column_stack([np.ones(len(i)), np.asarray(z, dtype=float)])
+    subgradient = (
+        gaussian_subgradient_residual if family == "gaussian" else subgradient_residual
+    )
+    for k, lam in enumerate(path.lambdas):
+        theta = [path.centered_intercept[k], path.coef[0, k]]
+        residual = subgradient(Z, response, theta, lam, alpha, factors)
+        assert np.max(np.abs(residual)) < KKT_TOL, (k, residual)
 
 
 def anchored_design():
@@ -690,6 +773,8 @@ def test_anchored_fits_are_stationary_against_exact_mean_standardization(
     family, alpha, routes
 ):
     X, k, m, i = anchored_design()
+    mean = sum(map(Fraction, X[:, 0])) / len(X)
+    assert mean == 2**54 + 6 and Fraction(float(mean)) != mean
     y = (
         k / 2 - m / 4 + (i % 3) / 4
         if family == "gaussian"

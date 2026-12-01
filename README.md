@@ -557,7 +557,11 @@ with a comment beginning "Differs from R biglasso".
   factor 1 ± 2e-8 of the column's variance. The steps, in order:
   1. It tries that first center and centered scale, unless the first
      center's measured error is material, which applies even when one
-     corrected center rounds back to the first.
+     corrected center rounds back to the first. If the correction changes
+     the center, the existing correction pass also gathers a cheap
+     certificate for that corrected center and scale, for up to
+     180,143,968 fitted rows. If it succeeds, those values are kept with
+     the unanchored kernels; otherwise the first-center ladder continues.
   2. It tries the same center with a compensated scale.
   3. It *anchors* the column: it standardizes `((x - a) - d) / s` about a
      float64 anchor `a` near the mean, with `d` the mean of the rounded

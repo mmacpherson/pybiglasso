@@ -426,6 +426,26 @@ pub(super) struct Naive {
 }
 
 impl Naive {
+    /// Certify the baseline's final corrected point with statistics gathered
+    /// about that point. The initial point's P111 flag says nothing about
+    /// this representation; both certificates must independently succeed.
+    pub(super) fn corrected_ordinary<T: Trace>(
+        &self,
+        centering: Centering,
+        controls: &Controls,
+        t: &mut T,
+    ) -> Option<Selected> {
+        t.section("corrected ordinary");
+        if controls.fail.cheap || !self.finite() {
+            return None;
+        }
+        let (bound, interval) = self.bounds(centering.scale, t);
+        if !bound.is_some_and(|b| b <= controls.tau) || !certified(centering.scale, interval, controls.tau, t) {
+            return None;
+        }
+        Some(Selected { route: Route::Ordinary, centering, uncertified: None, cheap: true, inconclusive: None })
+    }
+
     pub(super) fn finite(&self) -> bool {
         self.d.is_finite() && self.q.is_finite() && self.a.is_finite()
     }
@@ -745,10 +765,13 @@ impl<D: Design> Fit<'_, D> {
         c: &C,
         first: &FirstPass,
         main: Centering,
+        corrected: Option<Naive>,
         controls: &Controls,
         t: &mut T,
     ) -> Selected {
-        let selected = self.ladder(c, first, main, controls, t);
+        let selected = corrected
+            .and_then(|stats| stats.corrected_ordinary(main, controls, t))
+            .unwrap_or_else(|| self.ladder(c, first, main, controls, t));
         t.section("route");
         t.note("route", f64::from(selected.route as u8));
         t.note("reason", f64::from(selected.uncertified.map_or(0, |u| u as u8)));

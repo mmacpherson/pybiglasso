@@ -157,7 +157,15 @@ A column's standardization is chosen in this order:
    runs. The final center and scale decide
    whether a column is used (scale > 10^-6) and whether the fit is rejected
    (nonfinite values). The rest of the ladder never changes either decision.
-   An unused column records these values.
+   An unused column records these values. If a correction pass runs and
+   2 ≤ n ≤ 180,143,968, it also gathers a separate sum of absolute
+   differences about the corrected point. The cheap test below first tries
+   that point and its final baseline scale. A success is **Ordinary** with
+   exactly those bits; a miss proceeds with the original first-point
+   statistics. No compensated retry is made about the corrected point.
+   There is no additional pass over X for this attempt. Above the cheap
+   row-count range, or when the correction rounds back and no pass runs,
+   selection starts directly at the first-point ladder below.
 2. **Ordinary**, by a cheap first test. This needs the first pass's measured
    mean to be within 10^-6 (no correction) and 2 ≤ n ≤ 180,143,968. The
    test uses today's serial sums D of e and Q of f, and one added serial
@@ -193,7 +201,7 @@ A column's standardization is chosen in this order:
    keeps the baseline standardization from step 1. The fit warns that it is
    standardized without certified centering, and gives which reason applies.
 
-**The two Ordinary tests.** The cheap test and the compensated retry are
+**The two first-point Ordinary tests.** The cheap test and the compensated retry are
 separately sufficient certificates. A miss on the first always runs the
 second before any other route is tried. So every column the compensated
 ladder alone would certify Ordinary is still Ordinary, with the same
@@ -221,6 +229,7 @@ update).
 |---|---|
 | Dropped (baseline cutoff), or Ordinary by the cheap test | 2 |
 | Dropped after the baseline correction pass | 3 |
+| Ordinary certified about the corrected point | 3 |
 | Ordinary after a reread, or Rescaled | 3 |
 | Anchored, without / with the baseline correction pass | 4 / 5 |
 | Re-anchored or warned | one more |
