@@ -138,13 +138,11 @@ impl Dataset {
         n_fit: usize,
     ) -> Result<Option<Path>, String> {
         let fit = Fit { x, y, params, mask: mask.map(|(m, _)| m), rows: mask.map(|(_, rows)| rows), n_fit };
-        let Standardization { center, scale, mask_safe, imprecise } = fit.center_scale()?;
-        if !mask_safe {
+        let standardization = fit.center_scale()?;
+        if !standardization.mask_safe {
             return Ok(None);
         }
-        let mut path = fit.run(center, scale)?;
-        path.note_imprecise(imprecise);
-        Ok(Some(path))
+        fit.run(standardization).map(Some)
     }
 
     fn fit_inner(&self, options: JsValue) -> Result<JsValue, String> {
@@ -271,6 +269,20 @@ impl Dataset {
                 Event::ImpreciseCenter(j) => format!(
                     "Feature {} is too far from zero to center precisely, which can make the fit inaccurate; subtract a reference value from it first.",
                     j + 1
+                ),
+                Event::Uncertified(j, why) => format!(
+                    "Feature {} is standardized without the certified centering, because {}.",
+                    j + 1,
+                    match why {
+                        Uncertified::Sums => "its sums are too large for it to be checked",
+                        Uncertified::Spread =>
+                            "its spread is too close to the minimum usable scale to standardize with certified centering",
+                    }
+                ),
+                Event::UncertifiedAnchor(j, w) => format!(
+                    "Feature {} is centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+                    j + 1,
+                    w.describe()
                 ),
                 Event::PrefitSaturated => "The unpenalized columns saturated the model before the path.".into(),
                 Event::Dfmax(i) => format!("Feature limit reached at lambda {}; the path stopped early.", i + 1),

@@ -397,6 +397,30 @@ def _validate_args(
     )
 
 
+def _inconclusive(bound, low, high, mean_ok, variance_ok):
+    """Which of an uncertified anchored column's checks failed, in words.
+
+    Bounds and interval endpoints print as their stored binary64 values, in
+    the shortest form that reads back to the same value (repr), never
+    rounded inward.
+    """
+    reasons = []
+    if not mean_ok:
+        reasons.append(
+            "its standardized mean couldn't be bounded"
+            if math.isnan(bound)
+            else f"its standardized mean is bounded only by {bound!r} (the stored bound)"
+        )
+    if not variance_ok:
+        reasons.append(
+            "its variance couldn't be enclosed"
+            if math.isnan(low)
+            else "its scale isn't certified against its variance interval "
+            f"[{low!r}, {high!r}] (the stored endpoints)"
+        )
+    return ", and ".join(reasons) or "a test forced the check to fail"
+
+
 def _assemble_path(results, data, alpha, family, r_compatible):
     if imprecise := results.pop("imprecise_center", []):
         names = ", ".join(data.feature_names[index] for index in imprecise[:5])
@@ -408,6 +432,46 @@ def _assemble_path(results, data, alpha, family, r_compatible):
             "as each column's minimum, before fitting.",
             stacklevel=3,
         )
+
+    reasons = {
+        "sums": "their sums are too large for them to be checked",
+        "spread": "their spread is too close to the minimum usable scale to "
+        "standardize with certified centering",
+    }
+    if inconclusive := results.pop("inconclusive", []):
+        if len(inconclusive) == 1:
+            j, bound, low, high, mean_ok, variance_ok = inconclusive[0]
+            warnings.warn(
+                f"Column {data.feature_names[j]} of X is centered about an anchor "
+                f"without a certificate: {_inconclusive(bound, low, high, mean_ok, variance_ok)}. "
+                "The fit uses that centering, which may not meet the 1e-8 accuracy "
+                "targets.",
+                stacklevel=3,
+            )
+        else:
+            details = "; ".join(
+                f"{data.feature_names[j]} ({_inconclusive(bound, low, high, mean_ok, variance_ok)})"
+                for j, bound, low, high, mean_ok, variance_ok in inconclusive[:5]
+            )
+            more = (
+                f"; and {len(inconclusive) - 5} more" if len(inconclusive) > 5 else ""
+            )
+            warnings.warn(
+                f"{len(inconclusive)} columns of X are centered about an anchor "
+                f"without a certificate: {details}{more}. "
+                "The fit uses that centering, which may not meet the 1e-8 accuracy "
+                "targets.",
+                stacklevel=3,
+            )
+    for reason, columns in results.pop("uncertified", {}).items():
+        if columns:
+            names = ", ".join(data.feature_names[index] for index in columns[:5])
+            more = f" and {len(columns) - 5} more" if len(columns) > 5 else ""
+            warnings.warn(
+                f"Column(s) {names}{more} of X are standardized without the "
+                f"certified centering, because {reasons[reason]}.",
+                stacklevel=3,
+            )
 
     # Keep the fitted prefix (saturation and dfmax can stop it early), then
     # return coefficients to X's original scale.
@@ -528,11 +592,17 @@ def _fit_path(X, y, row_indices, params, n_threads, on_lambda, family):
         family=family,
     )
     path.pop("row_path")  # gathered or masked rows; reported for tests
+    path.pop("route")  # each column's standardization route; reported for tests
+    path.pop("cheap_ordinary")  # Ordinary by the cheap first test; for tests
     events = path.pop("events")
     path["imprecise_center"] = [j for kind, j in events if kind == "imprecise_center"]
+    path["uncertified"] = {
+        reason: [j for kind, j in events if kind == f"uncertified_{reason}"]
+        for reason in ("sums", "spread")
+    }
     for kind, il in events:
-        if kind == "imprecise_center":
-            continue
+        if kind == "imprecise_center" or kind.startswith("uncertified_"):
+            continue  # column warnings, given with the fit's feature names
         where = f"λ[{il + 1}/{params.nlambda}]"
         message = {
             "prefit_saturated": "Model saturated by the unpenalized columns alone; no path fit.",

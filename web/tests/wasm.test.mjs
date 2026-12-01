@@ -239,3 +239,51 @@ test("a finite held-out prediction with an overflowing squared residual scores a
     }
   } finally { d.free(); }
 });
+
+test("certified centering: anchored columns, and Legacy warnings with their reasons", () => {
+  // Six rows of 2^33, four of 2^33 + 2^-19: the baseline scale is above the
+  // cutoff, but repaired scales are not, so the column keeps the baseline
+  // standardization with both warnings. A column near 2^54 in steps of 4 has
+  // no float64 mean and is anchored, without a warning.
+  const spread = [2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, 2 ** 33, ...Array(4).fill(2 ** 33 + 2 ** -19)];
+  // Replay the baseline serial sum, mean, and centered RMS in binary64.
+  const baselineCenter = spread.reduce((a, b) => a + b, 0) / spread.length;
+  const baselineScale = Math.sqrt(
+    spread.reduce((a, x) => a + (x - baselineCenter) ** 2, 0) / spread.length,
+  );
+  // steps averaging 6: the mean 2^54 + 6 lies between float64 values
+  const far = [0, 4, 8, 12, 0, 4, 8, 12, 0, 12].map((k) => 2 ** 54 + k);
+  const y = Float64Array.from(spread, (_, i) => i % 2);
+  for (const family of ["gaussian", "binomial"]) {
+    const d = new Dataset(spread.length, 2);
+    try {
+      d.write_column(0, 0, Float64Array.from(spread));
+      d.write_column(1, 0, Float64Array.from(far));
+      d.write_response(0, y);
+      const fit = d.fit({ family, alpha: 1, nlambda: 3 });
+      assert.equal(fit.scale[0], baselineScale);
+      assert.deepEqual(fit.anchored, [false, true]);
+      assert(fit.warnings.some((w) => w.startsWith("Feature 1 is standardized without the certified centering, because its spread is too close")), fit.warnings);
+      assert(fit.warnings.some((w) => w.startsWith("Feature 1 is too far from zero")), fit.warnings);
+      assert(!fit.warnings.some((w) => w.startsWith("Feature 2")), fit.warnings);
+    } finally { d.free(); }
+  }
+});
+
+test("an uncertified anchor warns for itself, not as an imprecise center", () => {
+  // [a, -a], a = 0x1.6a09e667f3bccp+511: centered exactly at 0, but the
+  // variance interval overflows, so the column stays anchored and warned.
+  const a = 0x16a09e667f3bcc * 2 ** (511 - 52);
+  for (const family of ["gaussian", "binomial"]) {
+    const d = new Dataset(2, 1);
+    try {
+      d.write_column(0, 0, Float64Array.from([a, -a]));
+      d.write_response(0, Float64Array.from([0, 1]));
+      const fit = d.fit({ family, alpha: 1, lambdas: [2] });
+      assert.deepEqual([fit.center[0], fit.center_offset[0], fit.anchored[0]], [0, 0, true]);
+      assert.deepEqual(fit.warnings.filter((w) => w.startsWith("Feature 1")), [
+        "Feature 1 is centered about an anchor without a certificate: its variance couldn't be enclosed. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+      ]);
+    } finally { d.free(); }
+  }
+});

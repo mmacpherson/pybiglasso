@@ -180,31 +180,34 @@ pub(super) fn blocked_sum(values: &[f64]) -> f64 {
 
 /// Default mode's residual update for a coefficient change of `shift`, and
 /// the updated residual's sum in blocked_sum's order, in one pass.
-fn update_blocked<C: Col>(
+pub(super) fn update_blocked<C: Col>(
     column: &C,
     residual: &mut [f64],
     mask: Option<&[f64]>,
     shift: f64,
-    center: f64,
-    scale: f64,
+    k: &Centering,
 ) -> f64 {
-    struct Op<'a, C> {
+    // ANCHORED: z = ((x - center) - offset) / scale, one more subtraction
+    // per row; otherwise (x - center) / scale.
+    struct Op<'a, C, const ANCHORED: bool> {
         column: &'a C,
         residual: &'a mut [f64],
         mask: Option<&'a [f64]>,
         shift: f64,
         center: f64,
+        offset: f64,
         scale: f64,
     }
-    impl<C: Col> WithSimd for Op<'_, C> {
+    impl<C: Col, const ANCHORED: bool> WithSimd for Op<'_, C, ANCHORED> {
         type Output = f64;
         #[inline(always)]
         fn with_simd<S: Simd>(self, simd: S) -> f64 {
-            let Op { column, residual, mask, shift, center, scale } = self;
+            let Op { column, residual, mask, shift, center, offset, scale } = self;
+            let z = |x: f64| if ANCHORED { ((x - center) - offset) / scale } else { (x - center) / scale };
             let mut total = 0.;
             for (k, r) in residual.chunks_mut(CHUNK).enumerate() {
-                let offset = k * CHUNK;
-                let c = Span { col: column, i0: offset, n: r.len() };
+                let row0 = k * CHUNK;
+                let c = Span { col: column, i0: row0, n: r.len() };
                 let body = r.len() / LANES * LANES;
                 let mut acc = [V(simd, simd.splat_f64s(0.)); LANES];
                 let mut scalar_lanes = [0.; LANES];
@@ -212,8 +215,8 @@ fn update_blocked<C: Col>(
                     // Never read excluded X: selected-row nonfinite policy and
                     // masked residual zeros must remain exactly as in stock.
                     for i in 0..body {
-                        if mask[offset + i] != 0. {
-                            r[i] -= shift * ((c.at(i) - center) / scale);
+                        if mask[row0 + i] != 0. {
+                            r[i] -= shift * z(c.at(i));
                         }
                         scalar_lanes[i % LANES] += r[i];
                     }
@@ -237,7 +240,10 @@ fn update_blocked<C: Col>(
                             let x = regs_of::<S>(block);
                             let (rv, _) = S::as_mut_simd_f64s(&mut r[start + i..start + i + LANES]);
                             for m in 0..regs::<S>() {
-                                let centered = simd.sub_f64s(x[m], simd.splat_f64s(center));
+                                let mut centered = simd.sub_f64s(x[m], simd.splat_f64s(center));
+                                if ANCHORED {
+                                    centered = simd.sub_f64s(centered, simd.splat_f64s(offset));
+                                }
                                 let standardized = simd.div_f64s(centered, simd.splat_f64s(scale));
                                 let change = simd.mul_f64s(simd.splat_f64s(shift), standardized);
                                 rv[m] = simd.sub_f64s(rv[m], change);
@@ -249,8 +255,8 @@ fn update_blocked<C: Col>(
                 }
                 let mut tail = 0.;
                 for i in body..r.len() {
-                    if mask.is_none_or(|m| m[offset + i] != 0.) {
-                        r[i] -= shift * ((c.at(i) - center) / scale);
+                    if mask.is_none_or(|m| m[row0 + i] != 0.) {
+                        r[i] -= shift * z(c.at(i));
                     }
                     tail += r[i];
                 }
@@ -259,7 +265,12 @@ fn update_blocked<C: Col>(
             total
         }
     }
-    dispatch(Op { column, residual, mask, shift, center, scale })
+    let (center, offset, scale) = (k.center, k.offset, k.scale);
+    if k.anchored {
+        dispatch(Op::<C, true> { column, residual, mask, shift, center, offset, scale })
+    } else {
+        dispatch(Op::<C, false> { column, residual, mask, shift, center, offset, scale })
+    }
 }
 
 impl<D: Design> Fit<'_, D> {
@@ -274,9 +285,8 @@ impl<D: Design> Fit<'_, D> {
             }
             let jj = path.col_map[j];
             let column = self.x.col(jj);
-            let (center, scale) = (path.center[jj], path.scale[jj]);
-            let score = standardized_score(&column, &st.residual, st.residual_sum, center, scale, self.n_fit as f64)
-                + st.beta[j];
+            let k = path.centering(jj);
+            let score = standardized_score(&column, &st.residual, st.residual_sum, &k, self.n_fit as f64) + st.beta[j];
             st.scores[j] = score;
             // Differs from R biglasso, which multiplies lambda by the penalty
             // factor first, as the binomial solver here does.
@@ -290,9 +300,10 @@ impl<D: Design> Fit<'_, D> {
             st.version += 1;
             largest = largest.max(shift * shift);
             st.residual_sum = if p.r_compatible {
-                self.update_in_row_order(&column, &mut st.residual, shift, center, scale)
+                debug_assert!(!k.anchored, "compatibility mode never anchors");
+                self.update_in_row_order(&column, &mut st.residual, shift, k.center, k.scale)
             } else {
-                update_blocked(&column, &mut st.residual, self.mask, shift, center, scale)
+                update_blocked(&column, &mut st.residual, self.mask, shift, &k)
             };
             st.beta[j] = value;
         }
@@ -396,14 +407,7 @@ impl<D: Design> Fit<'_, D> {
                     return 0;
                 }
                 let jj = path.col_map[j];
-                *score = standardized_score(
-                    &self.x.col(jj),
-                    residual,
-                    sum,
-                    path.center[jj],
-                    path.scale[jj],
-                    self.n_fit as f64,
-                );
+                *score = standardized_score(&self.x.col(jj), residual, sum, &path.centering(jj), self.n_fit as f64);
                 // Differs from R biglasso in the order of the penalty product,
                 // as in the sweep.
                 let l1 = lam * p.alpha * p.penalty_factor[jj];
@@ -491,8 +495,7 @@ impl<D: Design> Fit<'_, D> {
                     &self.x.col(jj),
                     &st.residual,
                     st.residual_sum,
-                    path.center[jj],
-                    path.scale[jj],
+                    &path.centering(jj),
                     self.n_fit as f64,
                 ))
             })
@@ -529,6 +532,23 @@ impl<D: Design> Fit<'_, D> {
                         st.il,
                         j
                     );
+                    // An anchored column is skipped only by exact same-epoch
+                    // reuse, whose stored score is the fresh one, bit for bit.
+                    if path.anchored[jj] {
+                        let anchor = &cache.anchors[j];
+                        assert_eq!(
+                            anchor.epoch, st.version,
+                            "cross-epoch skip of anchored column il={} j={}",
+                            st.il, j
+                        );
+                        assert_eq!(
+                            q.to_bits(),
+                            anchor.score.to_bits(),
+                            "same-epoch reuse mismatch il={} j={}",
+                            st.il,
+                            j
+                        );
+                    }
                     if let Some(next) = plan.next {
                         let cutoff = f64::from_bits(next.cutoff_bits);
                         assert_eq!(q.abs() > cutoff, next.decision, "shadow next SSR mismatch il={} j={}", st.il, j);
@@ -683,6 +703,11 @@ impl<D: Design> Fit<'_, D> {
             .col_map
             .par_iter()
             .map(|&jj| {
+                // No cross-epoch certificate on an anchored column: the bounds
+                // model (x - c) / s. Same-epoch reuse of an exact score stays.
+                if path.anchored[jj] {
+                    return None;
+                }
                 bound::Meta::make(&self.x.col(jj), path.center[jj], path.scale[jj], self.n_fit, |i| self.fits(i))
             })
             .collect();
@@ -709,8 +734,9 @@ impl<D: Design> Fit<'_, D> {
         })
     }
 
-    pub(super) fn run_gaussian(&self, center: Vec<f64>, scale: Vec<f64>) -> Result<Path, String> {
+    pub(super) fn run_gaussian(&self, standardization: Standardization) -> Result<Path, String> {
         let p = self.params;
+        let scale = &standardization.scale;
         let col_map: Vec<usize> = (0..scale.len()).filter(|&j| scale[j] > SCALE_MIN).collect();
         if col_map.is_empty() {
             return Err("X has no varying features after standardization.".into());
@@ -723,22 +749,7 @@ impl<D: Design> Fit<'_, D> {
             );
         }
         let nl = p.nlambda;
-        let (offset, anchored) = Path::unanchored(&center);
-        let mut path = Path {
-            center,
-            offset,
-            anchored,
-            scale,
-            col_map,
-            lambda: vec![0.0; nl],
-            intercept: vec![p.ybar; nl],
-            coef_rows: vec![None; nl],
-            coef_vals: vec![None; nl],
-            iters: vec![0; nl],
-            deviance: vec![0.0; nl],
-            n_reject: vec![0; nl],
-            events: vec![],
-        };
+        let mut path = Path::new(standardization, col_map, nl, p.ybar);
         let mut residual = Rows::new(self.x.nrow(), 0.0);
         for i in 0..residual.len() {
             if self.fits(i) {
@@ -888,23 +899,8 @@ mod tests {
                         rows: Some(&rows),
                         n_fit: rows.len(),
                     };
-                    let Standardization { center, scale, .. } = fit.center_scale().unwrap();
-                    let (offset, anchored) = Path::unanchored(&center);
-                    let path = Path {
-                        center,
-                        offset,
-                        anchored,
-                        scale,
-                        col_map: vec![0, 1, 2],
-                        lambda: vec![1.0],
-                        intercept: vec![0.0],
-                        coef_rows: vec![None],
-                        coef_vals: vec![None],
-                        iters: vec![0],
-                        deviance: vec![0.0],
-                        n_reject: vec![0],
-                        events: vec![],
-                    };
+                    let mut path = Path::new(fit.center_scale().unwrap(), vec![0, 1, 2], 1, 0.0);
+                    path.lambda = vec![1.0];
                     let mut residual = Rows::new(n, 0.0);
                     for i in 0..n {
                         if fit.fits(i) {

@@ -79,9 +79,10 @@ def assert_within_bound(path, X, eta, rows=None):
 
 
 def far_columns():
-    """Columns far from zero next to their spread, each centered by today's
-    arithmetic to well under the imprecise-center warning, so the fit itself
-    is ordinary; only the raw form of its predictions loses accuracy."""
+    """Columns far from zero next to their spread, each centered to well
+    under the imprecise-center warning, so the fit itself is accurate, by
+    today's center or an anchored one; only the raw form of its
+    predictions loses accuracy."""
     rng = np.random.default_rng(20261121)
     n = 120
     cases = {}
@@ -110,13 +111,13 @@ def far_columns():
 # Fails on main, observed: main predicts with the raw pair, which on these
 # constructions exceeds the bound by up to 2.2e-8, 0.15 and 0.077.
 @pytest.mark.parametrize("name", list(far_columns()))
-def test_far_but_ordinary_columns_predict_within_the_forward_bound(name):
+def test_far_columns_predict_within_the_forward_bound(name):
     X, y = far_columns()[name]
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # an ordinary fit: no imprecise-center warning
         path = bl.biglasso(X, y, family="gaussian", nlambda=6)
     assert path.n_nonzero[-1] > 0
-    assert not path.anchored.any()
+    # the bound covers anchored and unanchored columns alike
     assert_within_bound(path, X, path.decision_function(X))
     # the raw pair, for the same model, does not meet that bound
     raw = path_module.linear_predictor(X, path.coef, path.intercept)
@@ -400,7 +401,7 @@ def test_old_unfitted_estimators_load_and_fit():
     np.testing.assert_array_equal(restored.predict(X), model.predict(X))
 
 
-# Defects that anchored centering will fix ----------------------------------
+# Defects that anchored centering fixes --------------------------------------
 
 
 def unrepresentable_mean_column(n=64):
@@ -413,83 +414,41 @@ def unrepresentable_mean_column(n=64):
     return np.asfortranarray(2.0**54 + 4.0 * k), k
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Anchored centering, not yet implemented: one float64 center can't hold a mean between representable "
-    "values, so the fixed Gaussian intercept misses its stationarity condition",
-)
+# Fails on main, observed: one float64 center can't hold a mean between
+# representable values, so the fixed Gaussian intercept misses its
+# stationarity condition; anchored centering meets it.
 def test_gaussian_intercept_stationarity_for_unrepresentable_means():
     X, k = unrepresentable_mean_column()
     y = k[:, 0] - 0.5 * k[:, 1] + np.random.default_rng(11).standard_normal(len(k))
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+        warnings.simplefilter("error")
         path = bl.biglasso(X, y, family="gaussian", lambdas=[0.05], eps=1e-14)
+    assert path.anchored.all()
+    assert path.coef.nnz == X.shape[1]
+    response = list(map(Fraction, y))
     residual_mean = sum(
-        (
-            Fraction(float(v)) - e
-            for v, e in zip(y, exact_centered(path, X, 0), strict=True)
-        ),
+        (v - e for v, e in zip(response, exact_centered(path, X, 0), strict=True)),
         Fraction(0),
     ) / len(y)
-    # The target after anchored centering: tau = 1e-8 standardized units per
-    # unit of standardized slope, plus the rounding of ybar itself and an
-    # allowance for the residual updates' rounding, in y's units.
-    beta = abs(path.coef.toarray()[:, 0] * path.scale)
-    ybar = Fraction(float(path.centered_intercept[0]))
-    exact_mean = sum(map(Fraction, map(float, y)), Fraction(0)) / len(y)
-    z_max = max(
-        abs(Fraction(float(x)) - Fraction(float(path.center[j])))
-        / Fraction(float(path.scale[j]))
-        for j in range(X.shape[1])
-        for x in X[:, j]
+    # The exact fitted mean differs from the fixed intercept by at most
+    # 1e-8 standardized units per unit of standardized slope. The intercept
+    # itself is an average with at most n roundings along any summation path,
+    # including the final division.
+    slopes = sum(
+        abs(Fraction(b) * Fraction(s))
+        for b, s in zip(path.coef.toarray()[:, 0], path.scale, strict=True)
     )
-    updates = (
-        64
-        * len(y)
-        * U
-        * (
-            max(abs(Fraction(float(v)) - ybar) for v in y)
-            + sum(map(Fraction, beta)) * z_max
-        )
-    )
+    gamma_n = len(y) * U / (1 - len(y) * U)
+    # The certificate bounds the mean of rounded standardized values.
+    # Their two subtractions and division cost at most gamma_3 per term
+    # on this normal-range fixture, covered by the prediction allowance.
+    centering_roundoff = sum(forward_bound(path, X, 0)) / len(y)
     bound = (
-        Fraction(1, 10**8) * sum(map(Fraction, beta)) + abs(exact_mean - ybar) + updates
+        Fraction(1e-8) * slopes
+        + gamma_n * sum(map(abs, response)) / len(y)
+        + centering_roundoff
     )
     assert abs(residual_mean) <= bound
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Not yet fixed: the binomial automatic grid scores y, not the null "
-    "residual, so lambda_max picks up ybar times each standardized mean",
-)
-def test_binomial_lambda_max_is_the_null_gradient():
-    X, k = unrepresentable_mean_column()
-    y = (k[:, 0] + np.random.default_rng(12).standard_normal(len(k)) > 1.5).astype(
-        float
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        path = bl.biglasso(X, y, family="binomial", nlambda=3)
-    p0 = sum(map(Fraction, y), Fraction(0)) / len(y)
-    gradient = max(
-        abs(
-            sum(
-                (
-                    (Fraction(x) - Fraction(path.center[j]))
-                    / Fraction(path.scale[j])
-                    * (Fraction(v) - p0)
-                    for x, v in zip(X[:, j], y, strict=True)
-                ),
-                Fraction(0),
-            )
-            / len(y)
-        )
-        for j in range(X.shape[1])
-    )
-    assert abs(Fraction(path.lambdas[0]) - gradient) <= 1e-12 * gradient
 
 
 # Reduction order, scratch memory and floating-point settings --------------

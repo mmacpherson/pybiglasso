@@ -98,7 +98,12 @@ macro_rules! v_op {
         }
     )*};
 }
-v_op!(Add add AddAssign add_assign add_f64s, Sub sub SubAssign sub_assign sub_f64s, Mul mul MulAssign mul_assign mul_f64s);
+v_op!(
+    Add add AddAssign add_assign add_f64s,
+    Sub sub SubAssign sub_assign sub_f64s,
+    Mul mul MulAssign mul_assign mul_f64s,
+    Div div DivAssign div_assign div_f64s
+);
 
 /// One row (f64) or a register of rows (V): the kernels' arithmetic on a
 /// row is written once, for both.
@@ -107,6 +112,7 @@ pub(super) trait Num:
     + std::ops::Add<Output = Self>
     + std::ops::Sub<Output = Self>
     + std::ops::Mul<Output = Self>
+    + std::ops::Div<Output = Self>
     + std::ops::AddAssign
     + std::ops::SubAssign
 {
@@ -240,7 +246,11 @@ pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// KKT scan also divides by scale * n, but its Gaussian coordinate update
 /// divides by scale and then by n.
 #[inline(always)]
-pub(super) fn standardized_score<C: Col>(c: &C, s: &[f64], s_sum: f64, center: f64, scale: f64, n_fit: f64) -> f64 {
+pub(super) fn standardized_score<C: Col>(c: &C, s: &[f64], s_sum: f64, k: &Centering, n_fit: f64) -> f64 {
+    if k.anchored {
+        return anchored_score(c, s, k) / n_fit;
+    }
+    let (center, scale) = (k.center, k.scale);
     let n = c.n();
     if center.abs() > 100.0 * scale {
         let mut score = 0.0;
@@ -250,4 +260,21 @@ pub(super) fn standardized_score<C: Col>(c: &C, s: &[f64], s_sum: f64, center: f
         return score / n_fit;
     }
     (dot_col(c, s) - center * s_sum) / (scale * n_fit)
+}
+
+/// sum(z * s) for an anchored column, z = ((x - a) - d) / scale, serially in
+/// row order, reading X in runs.
+/// Differs from R biglasso, which never anchors: these columns' raw moments
+/// would cancel, so their scores always use the centered values the
+/// certificate describes.
+#[inline(always)]
+fn anchored_score<C: Col>(c: &C, s: &[f64], k: &Centering) -> f64 {
+    let (center, offset, scale) = (k.center, k.offset, k.scale);
+    let mut score = 0.0;
+    let mut i = 0;
+    for_each_value(c, |x| {
+        score += (((x - center) - offset) / scale) * s[i];
+        i += 1;
+    });
+    score
 }

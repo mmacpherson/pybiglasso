@@ -36,6 +36,9 @@ fn to_dict<'py>(py: Python<'py>, path: Path) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("offset", path.offset.into_pyarray(py))?;
     d.set_item("anchored", path.anchored.into_pyarray(py))?;
     d.set_item("scale", path.scale.into_pyarray(py))?;
+    // Each column's route (solver::Route's numbers), reported for tests
+    d.set_item("route", path.route.iter().map(|&r| r as u8).collect::<Vec<_>>().into_pyarray(py))?;
+    d.set_item("cheap_ordinary", path.cheap.into_pyarray(py))?;
     d.set_item("col_map", path.col_map.into_iter().map(|x| x as i64).collect::<Vec<_>>().into_pyarray(py))?;
     d.set_item("lambda_", path.lambda.into_pyarray(py))?;
     d.set_item("intercept", path.intercept.into_pyarray(py))?;
@@ -43,9 +46,28 @@ fn to_dict<'py>(py: Python<'py>, path: Path) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("deviance", path.deviance.into_pyarray(py))?;
     d.set_item("n_reject", path.n_reject.into_pyarray(py))?;
     let events = PyList::empty(py);
+    // what each uncertified anchored column's checks showed:
+    // (column, mean bound, variance low, variance high, mean ok, variance ok)
+    let inconclusive = PyList::empty(py);
+    for e in &path.events {
+        if let Event::UncertifiedAnchor(j, w) = e {
+            inconclusive.append((
+                *j as i64,
+                w.mean_bound,
+                w.variance.0,
+                w.variance.1,
+                w.mean_certified,
+                w.variance_certified,
+            ))?;
+        }
+    }
+    d.set_item("inconclusive", inconclusive)?;
     for e in path.events {
         let (kind, il): (&str, i64) = match e {
             Event::ImpreciseCenter(j) => ("imprecise_center", j as i64),
+            Event::Uncertified(j, Uncertified::Sums) => ("uncertified_sums", j as i64),
+            Event::Uncertified(j, Uncertified::Spread) => ("uncertified_spread", j as i64),
+            Event::UncertifiedAnchor(j, _) => ("uncertified_anchor", j as i64),
             Event::PrefitSaturated => ("prefit_saturated", -1),
             Event::Dfmax(il) => ("dfmax", il as i64),
             Event::Saturated(il) => ("saturated", il as i64),
@@ -117,18 +139,13 @@ fn run_typed<T: Elem + Element>(
                 ($design:expr, $y:expr, $mask:expr, $n_fit:expr, $rows:expr) => {{
                     let d = $design;
                     let fit = Fit { x: &d, y: $y, params, mask: $mask, rows: $rows.masked_rows(), n_fit: $n_fit };
-                    let Standardization { center, scale, mask_safe, imprecise } = fit.center_scale().map_err(Fail)?;
-                    if !mask_safe {
+                    let standardization = fit.center_scale().map_err(Fail)?;
+                    if !standardization.mask_safe {
                         // a row left out holds something the mask can't sweep
                         // safely: gather the rows instead
                         return Err(Fallback);
                     }
-                    fit.run(center, scale)
-                        .map(|mut path| {
-                            path.note_imprecise(imprecise);
-                            (path, $rows.name())
-                        })
-                        .map_err(Fail)
+                    fit.run(standardization).map(|path| (path, $rows.name())).map_err(Fail)
                 }};
             }
             macro_rules! by_layout {
@@ -321,17 +338,11 @@ fn run_mapped(
                     ($design:expr, $y:expr, $mask:expr, $n:expr) => {{
                         let d = $design;
                         let fit = Fit { x: &d, y: $y, params, mask: $mask, rows: rows.masked_rows(), n_fit: $n };
-                        let Standardization { center, scale, mask_safe: safe, imprecise } =
-                            fit.center_scale().map_err(Fail)?;
-                        if !safe {
+                        let standardization = fit.center_scale().map_err(Fail)?;
+                        if !standardization.mask_safe {
                             return Err(Fallback);
                         }
-                        fit.run(center, scale)
-                            .map(|mut p| {
-                                p.note_imprecise(imprecise);
-                                (p, rows.name())
-                            })
-                            .map_err(Fail)
+                        fit.run(standardization).map(|p| (p, rows.name())).map_err(Fail)
                     }};
                 }
                 match rows {

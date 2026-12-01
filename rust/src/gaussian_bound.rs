@@ -36,6 +36,16 @@ pub(crate) fn arithmetic_ok() -> bool {
         && (min * std::hint::black_box(0.1)).to_bits() == 0x0001_9999_9999_999a
 }
 
+/// arithmetic_ok on every thread a fit's parallel work can run on: the
+/// current one and each worker of its Rayon pool.
+pub(crate) fn pool_arithmetic_ok() -> bool {
+    if rayon::current_num_threads() == 1 {
+        arithmetic_ok()
+    } else {
+        arithmetic_ok() && rayon::broadcast(|_| arithmetic_ok()).into_iter().all(|v| v)
+    }
+}
+
 /// A norm's input, read in ascending row order, once per pass the norm makes.
 trait Pass {
     fn len(&self) -> usize;
@@ -136,7 +146,7 @@ fn norm_safe(values: &impl Pass) -> Option<f64> {
     mul(maximum, up(squared.sqrt())?)
 }
 
-fn gamma_terms(operations: usize) -> Option<(f64, f64)> {
+pub(crate) fn gamma_terms(operations: usize) -> Option<(f64, f64)> {
     if operations as u128 > (1u128 << 53) {
         return None;
     }
@@ -311,8 +321,8 @@ pub(crate) fn test_bound(
     let d = difference_norm(a, b)?;
     let sum = if r_compatible { seqsum } else { super::gaussian::blocked_sum };
     Some(vec![
-        standardized_score(&column, a, sum(a), center, scale, n_fit as f64),
-        standardized_score(&column, b, sum(b), center, scale, n_fit as f64),
+        standardized_score(&column, a, sum(a), &Centering::plain(center, scale), n_fit as f64),
+        standardized_score(&column, b, sum(b), &Centering::plain(center, scale), n_fit as f64),
         m.radius(d, ra, rb)?,
         ra,
         rb,

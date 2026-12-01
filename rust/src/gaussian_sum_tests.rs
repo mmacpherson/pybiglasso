@@ -5,7 +5,18 @@ use super::*;
 fn per_row_arithmetic_and_excluded_rows_are_unchanged() {
     for n in [1, 7, 8, 9, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 9] {
         for masked in [false, true] {
-            for (center, scale, shift) in [(0., 0.5, 0.123456789), (1e9, 0.25, -0.15), (0., 1e150, 1e-200)] {
+            for (center, scale, shift, offset) in [
+                (0., 0.5, 0.123456789, None),
+                (1e9, 0.25, -0.15, None),
+                (0., 1e150, 1e-200, None),
+                // anchored: ((x - a) - d) / s, one more subtraction per row
+                (1e9, 0.25, -0.15, Some(3.0625)),
+                (1e9 + 0.5, 0.25, 0.7, Some(-1e-7)),
+            ] {
+                let k = match offset {
+                    Some(d) => Centering { center, offset: d, scale, anchored: true },
+                    None => Centering::plain(center, scale),
+                };
                 let x: Vec<_> = (0..n).map(|i| center + ((i * 17) % 31) as f64 * scale).collect();
                 let mask: Vec<_> = (0..n).map(|i| if masked && i % 3 == 1 { 0. } else { 1. }).collect();
                 let initial: Vec<_> =
@@ -13,12 +24,12 @@ fn per_row_arithmetic_and_excluded_rows_are_unchanged() {
                 let mut expected = initial.clone();
                 for i in 0..n {
                     if mask[i] != 0. {
-                        expected[i] -= shift * ((x[i] - center) / scale);
+                        let h = if let Some(d) = offset { (x[i] - center) - d } else { x[i] - center };
+                        expected[i] -= shift * (h / scale);
                     }
                 }
                 let mut actual = initial;
-                let sum =
-                    update_blocked(&Contig::<_, true>(&x), &mut actual, masked.then_some(&mask), shift, center, scale);
+                let sum = update_blocked(&Contig::<_, true>(&x), &mut actual, masked.then_some(&mask), shift, &k);
                 assert_eq!(
                     actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -32,7 +43,7 @@ fn per_row_arithmetic_and_excluded_rows_are_unchanged() {
 #[test]
 fn current_update_does_not_regroup_tiny_shift_over_large_scale() {
     let mut residual = [0.; 8];
-    update_blocked(&Contig::<_, true>(&[1e150; 8]), &mut residual, None, 1e-200, 0., 1e150);
+    update_blocked(&Contig::<_, true>(&[1e150; 8]), &mut residual, None, 1e-200, &Centering::plain(0., 1e150));
     assert_eq!(residual.map(f64::to_bits), [-1e-200_f64; 8].map(f64::to_bits));
 }
 
@@ -67,7 +78,7 @@ fn mapped_block_updates_keep_logical_lanes_across_storage_runs() {
                     .collect();
                 let design = MappedX { columns: vec![ChunkedColumn::new(chunks, n).unwrap()] };
                 let mut actual = initial.clone();
-                let sum = update_blocked(&design.col(0), &mut actual, None, 0.123456789, 0.3, 1.3);
+                let sum = update_blocked(&design.col(0), &mut actual, None, 0.123456789, &Centering::plain(0.3, 1.3));
                 assert_eq!(
                     actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
