@@ -153,18 +153,47 @@ def test_compare_full_requires_every_platform(arch_bits, snapshots, drop):
         arch_bits.compare(snapshots[0], candidates, ALL)
 
 
-def test_linux_only_flag_selects_linux(arch_bits, snapshots, monkeypatch):
+WITHOUT_MACOS = {"Linux", "Windows"}
+
+
+def test_compare_without_macos_accepts_linux_arm_and_windows(arch_bits, snapshots):
+    arch_bits.compare(snapshots[0], [snapshots[1], snapshots[3]], WITHOUT_MACOS)
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [[1], [3], [1, 2, 3]],
+    ids=["no-windows", "no-linux-arm", "with-macos"],
+)
+def test_compare_without_macos_requires_exactly_the_others(
+    arch_bits, snapshots, candidates
+):
+    with pytest.raises(AssertionError):
+        arch_bits.compare(
+            snapshots[0], [snapshots[i] for i in candidates], WITHOUT_MACOS
+        )
+
+
+def test_systems_flag_selects_the_expected_platforms(arch_bits, snapshots, monkeypatch):
     seen = []
     monkeypatch.setattr(
         arch_bits, "compare", lambda ref, cands, systems: seen.append(systems)
     )
+    paths = list(map(str, snapshots))
     for argv, expected in (
-        (["compare", "--linux-only", str(snapshots[0]), str(snapshots[1])], LINUX_ONLY),
-        (["compare", *map(str, snapshots)], ALL),
+        (["compare", "--systems", "Linux", "--", *paths[:2]], LINUX_ONLY),
+        (["compare", "--systems", "Linux", "Windows", "--", *paths], WITHOUT_MACOS),
+        (["compare", *paths], ALL),
     ):
         monkeypatch.setattr("sys.argv", ["check_arch_bits.py", *argv])
         arch_bits.main()
         assert seen[-1] == expected
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check_arch_bits.py", "compare", "--systems", "Solaris", "--", *paths],
+    )
+    with pytest.raises(SystemExit):
+        arch_bits.main()
 
 
 def test_match_accepts_any_machine_with_equal_bits(arch_bits, snapshots, tmp_path):
