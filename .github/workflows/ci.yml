@@ -139,12 +139,14 @@ jobs:
         ]'
         full=false
         if [ "$tier" = full ]; then full=true; fi
-        echo "tier=$tier" >> "$GITHUB_OUTPUT"
-        echo "full=$full" >> "$GITHUB_OUTPUT"
-        echo "recipes=$recipes" >> "$GITHUB_OUTPUT"
-        echo "kernels=$(jq -c . <<<"$kernels")" >> "$GITHUB_OUTPUT"
-        echo "tests=$(jq -c . <<<"$tests")" >> "$GITHUB_OUTPUT"
-        echo "wheels=$(jq -c . <<<"$wheels")" >> "$GITHUB_OUTPUT"
+        {
+          echo "tier=$tier"
+          echo "full=$full"
+          echo "recipes=$recipes"
+          echo "kernels=$(jq -c . <<<"$kernels")"
+          echo "tests=$(jq -c . <<<"$tests")"
+          echo "wheels=$(jq -c . <<<"$wheels")"
+        } >> "$GITHUB_OUTPUT"
 
   hooks:
     name: Pre-commit hooks
