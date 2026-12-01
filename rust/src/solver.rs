@@ -403,6 +403,7 @@ impl<D: Design> Fit<'_, D> {
         if t.traced() {
             trace_correction(t, nonfinite, (center, scale, first_residual_mean), self.params.r_compatible, correction);
         }
+        let mut corrected_stats = None;
         if let Some(corrected) = correction {
             // Differs from R biglasso: R retains the raw-sum mean.
             // Default mode partially repairs a material residual mean;
@@ -412,7 +413,17 @@ impl<D: Design> Fit<'_, D> {
             // rounded differences about this new, one-float center.
             center = corrected;
             t.section("main correction pass");
-            sums = self.centered_sums::<_, _, TODAY>(c, center, t).0;
+            if cheap {
+                // The certificate must describe this corrected point, not
+                // the first center. Collect its extra statistic during the
+                // existing pass, keeping the baseline sums in their order.
+                let (corrected_sums, _, absolute) = self.centered_sums::<_, _, ABS>(c, center, t);
+                sums = corrected_sums;
+                corrected_stats =
+                    Some(centering::Naive { n: self.n_fit, d: sums.deviations, q: sums.squares, a: absolute });
+            } else {
+                sums = self.centered_sums::<_, _, TODAY>(c, center, t).0;
+            }
             t.section("main");
             let variance = rn(t, "squares / n", Op::Div, sums.squares, nf);
             scale = sqrt(t, "corrected scale", variance);
@@ -441,7 +452,10 @@ impl<D: Design> Fit<'_, D> {
                 };
                 let first =
                     FirstPass { center: first_center, scale: first_scale, residual_mean: first_residual_mean, stage };
-                self.select(c, &first, main, controls, t)
+                // Eligibility and rejections still use the baseline state.
+                // On a certificate miss, the original ladder retains all
+                // its first-center statistics and its anchoring sequence.
+                self.select(c, &first, main, corrected_stats, controls, t)
             }
             _ => centering::Selected {
                 route: Route::Unchecked,
