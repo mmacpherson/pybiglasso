@@ -16,10 +16,11 @@ permissions: {}
 
 jobs:
   check-tag:
-    name: Tag matches version, on main
+    name: Tag matches version, on main, checked by make release-check
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read  # to find the release check's run
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
@@ -34,6 +35,18 @@ jobs:
         fi
         if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
           echo "::error::$GITHUB_REF_NAME isn't on main"
+          exit 1
+        fi
+    # Tag only the commit the full matrix passed by hand (AGENTS.md,
+    # Releasing): refuse a tag whose commit has no successful manual run of
+    # ci.yml, before CI runs and before the version is spent.
+    - name: The release check passed on this commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)
+        if [ "$passed" = 0 ]; then
+          echo "::error::no successful make release-check (a manual run of ci.yml) on $GITHUB_SHA; run it on main, then tag the commit it names"
           exit 1
         fi
 
