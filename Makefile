@@ -175,6 +175,13 @@ build:
 	rm -rf dist
 	uv build
 
+# the check before tagging a release: the full CI matrix, macOS included, on
+# main (or REF=<branch>), run by hand and waited for
+REF = main
+.PHONY: release-check
+release-check:
+	scripts/release_check.sh $(REF)
+
 # the sdist release.yml publishes, and a wheel built from it: build them,
 # check the metadata PyPI will render, and fit from the wheel with no extras
 .PHONY: check-dist

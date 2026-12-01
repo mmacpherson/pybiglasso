@@ -1,8 +1,9 @@
 name: CI alert for main
 
-# A push to main runs the platforms pull requests skip, macOS among them, so a
-# failure there is the first sign of a platform problem: report it in an
-# issue, one open issue at a time, commenting on it for each later failure.
+# A push to main runs Windows, every Python and the wheels, which most pull
+# requests skip, so a failure there is the first sign of a platform problem:
+# report it in an issue, one open issue at a time, commenting on it for each
+# later failure.
 # Cancelled runs are left out: main's concurrency group replaces pending runs
 # during a burst of merges, and a stuck or cancelled job still fails CI
 # passed, so the run itself ends as a failure.
