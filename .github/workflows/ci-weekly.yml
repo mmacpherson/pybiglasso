@@ -1,0 +1,33 @@
+name: Weekly full CI
+
+# The whole CI matrix once a week, so drift in the newest dependencies or in
+# the runner images shows up even in a week with no push to main. A workflow
+# of its own because release.yml also calls ci.yml, granting it no more than
+# contents: read, and the report below needs issues: write.
+on:
+  schedule:
+  - cron: 47 6 * * 1
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  # The weekly run has no pull request to show its failure: open an issue
+  notify:
+    name: Report a scheduled failure
+    needs: ci
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+    - env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        gh issue create --repo "$GITHUB_REPOSITORY" \
+          --title "Weekly full CI failed" \
+          --body "The weekly run of the full CI matrix failed: $RUN"

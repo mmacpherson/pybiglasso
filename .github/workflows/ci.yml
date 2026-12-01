@@ -37,23 +37,36 @@ env:
 # snapshot themselves, and rust-cross-architecture compares the two builds.
 
 jobs:
-  # What a pull request runs follows from the files it changes, in three tiers:
-  # - packaging, bindings, the toolchain, dependencies, CI or the wheel checks:
-  #   everything, with every wheel, as main and releases run;
-  # - other code (the rest of rust/, src/, tests/, the native test launcher,
-  #   and the benchmark scripts the tests import): the macOS job as well, since
-  #   the kernels and their tests are platform-sensitive, and the Linux x86
-  #   wheel; the other wheels wait for main;
-  # - anything else (docs, benchmarks, the playground): every platform's tests
-  #   but macOS, whose runners can queue for an hour, and the Linux x86 wheel.
+  # What runs follows from the event and, on a pull request, the files it
+  # changes, in three tiers:
+  # - full: main, release.yml, ci-weekly.yml's weekly run, a manual run, or a
+  #   pull request changing
+  #   packaging, bindings, the toolchain, dependencies, CI or the wheel
+  #   checks. Every job: every Python on Linux x86, Linux ARM, Windows and
+  #   macOS, the dependency bounds, the sdist, every wheel, and the bit check
+  #   across all four platforms and the wheels.
+  # - code: a pull request changing the rest of rust/, src/ or tests/, docs/
+  #   (whose snippets and text the tests read), the native test launcher, or
+  #   the benchmark scripts the tests import. The
+  #   hooks, the native kernels and Python tests on Linux x86 (Python 3.15,
+  #   with the speed check) and Linux ARM (3.14), the minimum dependencies
+  #   (3.11), and the bit check between the two Linux builds. Windows, macOS,
+  #   whose runners can queue for an hour, and the wheels wait for main.
+  # - docs: anything else (the README, the playground, benchmark records).
+  #   The hooks only.
+  # The data recipes run in the full tier, and in the others when docs/data.md,
+  # the ingest module or the recipe tests change.
   # (A small inline decision rather than a make recipe: it is CI plumbing,
   # with nothing to run locally.)
   scope:
     name: Choose coverage
     runs-on: ubuntu-latest
     outputs:
+      tier: ${{ steps.choose.outputs.tier }}
       full: ${{ steps.choose.outputs.full }}
-      macos: ${{ steps.choose.outputs.macos }}
+      recipes: ${{ steps.choose.outputs.recipes }}
+      kernels: ${{ steps.choose.outputs.kernels }}
+      tests: ${{ steps.choose.outputs.tests }}
       wheels: ${{ steps.choose.outputs.wheels }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
@@ -67,28 +80,53 @@ jobs:
         BASE: ${{ github.event.pull_request.base.sha }}
         HEAD: ${{ github.event.pull_request.head.sha }}
       run: |
-        full=true
-        macos=true
+        tier=full
+        recipes=true
         if [ "$EVENT" = pull_request ]; then
-          full=false
-          macos=false
           builds='^(pyproject\.toml|uv\.lock|Makefile|(rust/)?(\.cargo/|rust-toolchain(\.toml)?$)|rust/(Cargo\.(toml|lock)|rustfmt\.toml|build\.rs|src/(lib|python)\.rs)|\.github/|docker/|scripts/(check_(wheel|arch_bits)|wheel_provenance)\.py)'
-          code='^((rust|src|tests)/|scripts/test_rust\.py$|benchmarks/[^/]+\.py$)'
+          code='^((rust|src|tests|docs)/|scripts/test_rust\.py$|benchmarks/[^/]+\.py$)'
+          recipe_files='^(docs/data\.md|src/pybiglasso/ingest\.py|tests/test_(data_recipes|ingest_streams)\.py)$'
           # --no-renames lists a renamed or deleted file's old path too. If
           # the diff fails, coverage stays full rather than reading as
           # "nothing changed".
           if ! files=$(git diff --no-renames --name-only "$BASE...$HEAD"); then
-            full=true; macos=true
             echo "::warning::could not list the changed files; running everything"
           elif changed=$(grep -E "$builds" <<<"$files"); then
-            full=true; macos=true
-            echo "everything, with every wheel: build-related changes:"; echo "$changed"
-          elif changed=$(grep -E "$code" <<<"$files"); then
-            macos=true
-            echo "macOS too, with the Linux x86 wheel: code changes:"; echo "$changed"
+            echo "full: build-related changes:"; echo "$changed"
           else
-            echo "no macOS, Linux x86 wheel: no code or build-related changes"
+            if changed=$(grep -E "$code" <<<"$files"); then
+              tier=code
+              echo "code: Linux x86 and ARM only:"; echo "$changed"
+            else
+              tier=docs
+              echo "docs: hooks only: no code or build-related changes"
+            fi
+            if changed=$(grep -E "$recipe_files" <<<"$files"); then
+              echo "and the data recipes:"; echo "$changed"
+            else
+              recipes=false
+            fi
           fi
+        fi
+        # The test matrix: speed runs the prediction speed check, snapshot
+        # records the bit snapshot rust-cross-architecture compares.
+        if [ "$tier" = full ]; then
+          kernels='["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]'
+          tests='[
+            {"os": "ubuntu-latest", "python": "3.11", "speed": false, "snapshot": false},
+            {"os": "ubuntu-latest", "python": "3.12", "speed": false, "snapshot": false},
+            {"os": "ubuntu-latest", "python": "3.13", "speed": false, "snapshot": false},
+            {"os": "ubuntu-latest", "python": "3.14", "speed": true, "snapshot": true},
+            {"os": "ubuntu-latest", "python": "3.15", "speed": false, "snapshot": false},
+            {"os": "ubuntu-24.04-arm", "python": "3.14", "speed": false, "snapshot": true},
+            {"os": "windows-latest", "python": "3.14", "speed": false, "snapshot": true}
+          ]'
+        else
+          kernels='["ubuntu-latest", "ubuntu-24.04-arm"]'
+          tests='[
+            {"os": "ubuntu-latest", "python": "3.15", "speed": true, "snapshot": true},
+            {"os": "ubuntu-24.04-arm", "python": "3.14", "speed": false, "snapshot": true}
+          ]'
         fi
         wheels='[
           {"platform": "linux-x86_64", "os": "ubuntu-latest", "target": "x86_64",
@@ -99,10 +137,13 @@ jobs:
           {"platform": "macos-x86_64", "os": "macos-15-intel", "target": "x86_64"},
           {"platform": "windows-x86_64", "os": "windows-latest", "target": "x64"}
         ]'
-        if [ "$full" = false ]; then wheels=$(jq '[.[0]]' <<<"$wheels"); fi
-        if [ "$macos" = false ]; then wheels=$(jq '[.[] | select(.os | startswith("macos") | not)]' <<<"$wheels"); fi
+        full=false
+        if [ "$tier" = full ]; then full=true; fi
+        echo "tier=$tier" >> "$GITHUB_OUTPUT"
         echo "full=$full" >> "$GITHUB_OUTPUT"
-        echo "macos=$macos" >> "$GITHUB_OUTPUT"
+        echo "recipes=$recipes" >> "$GITHUB_OUTPUT"
+        echo "kernels=$(jq -c . <<<"$kernels")" >> "$GITHUB_OUTPUT"
+        echo "tests=$(jq -c . <<<"$tests")" >> "$GITHUB_OUTPUT"
         echo "wheels=$(jq -c . <<<"$wheels")" >> "$GITHUB_OUTPUT"
 
   hooks:
@@ -124,14 +165,16 @@ jobs:
         make lint-wasm
 
   # Native kernels and exact-rational certificate audits, once per platform
-  # (macOS runs them in the macos job).
+  # scope chose (macOS runs them in the macos job).
   rust-kernels:
     name: Rust kernels (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.tier != 'docs'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.kernels) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
@@ -170,6 +213,8 @@ jobs:
 
   test:
     name: Python ${{ matrix.python }} (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.tier != 'docs'
     runs-on: ${{ matrix.os }}
     env:  # the test build (see the top of this file)
       CARGO_PROFILE_RELEASE_LTO: false
@@ -177,13 +222,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python: ['3.11', '3.12', '3.13', '3.14', '3.15']
-        include:
-        - os: ubuntu-24.04-arm
-          python: '3.14'
-        - os: windows-latest
-          python: '3.14'
+        include: ${{ fromJSON(needs.scope.outputs.tests) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
@@ -214,7 +253,7 @@ jobs:
     - name: Tests (against stored R biglasso 1.7.2 output)
       run: make test
     - name: Check default prediction speed
-      if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+      if: matrix.speed
       run: make test-speed
     - name: Save the Rust build for later runs
       if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -223,11 +262,11 @@ jobs:
         path: rust/target
         key: ${{ steps.rust-cache.outputs.cache-primary-key }}
     - name: Record fixed Rust fits for the cross-architecture check
-      if: matrix.python == '3.14'
+      if: matrix.snapshot
       shell: bash
       run: uv run python scripts/check_arch_bits.py record rust-bits-${{ matrix.os }}.json
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
-      if: matrix.python == '3.14'
+      if: matrix.snapshot
       with:
         name: rust-bits-${{ matrix.os }}
         path: rust-bits-${{ matrix.os }}.json
@@ -235,11 +274,11 @@ jobs:
         retention-days: 7
 
   # macOS runners queue longest, so its native kernels, Python tests and
-  # bit snapshot share one runner, and run only where scope says.
+  # bit snapshot share one runner, in the full tier only.
   macos:
     name: macOS (Rust kernels, Python 3.14, bit snapshot)
     needs: scope
-    if: needs.scope.outputs.macos == 'true'
+    if: needs.scope.outputs.full == 'true'
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
@@ -294,11 +333,14 @@ jobs:
   rust-cross-architecture:
     name: Rust fits, bit-identical across platforms
     needs: [scope, test, macos, wheels]
-    # without macOS on a pull request, compare the other three platforms
+    # the full tier compares all four platforms and the wheels; the code tier,
+    # which builds neither macOS nor wheels, the two Linux builds
     if: >-
-      always() && needs.test.result == 'success' && needs.wheels.result == 'success'
-      && (needs.macos.result == 'success'
-          || (needs.scope.outputs.macos == 'false' && needs.macos.result == 'skipped'))
+      always() && needs.scope.result == 'success' && needs.test.result == 'success'
+      && ((needs.scope.outputs.full == 'true'
+           && needs.macos.result == 'success' && needs.wheels.result == 'success')
+          || (needs.scope.outputs.tier == 'code'
+              && needs.macos.result == 'skipped' && needs.wheels.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
@@ -310,6 +352,7 @@ jobs:
         path: snapshots
         merge-multiple: true
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333    # v8.0.2
+      if: needs.scope.outputs.full == 'true'
       with:
         pattern: wheel-bits-*
         path: wheel-snapshots
@@ -317,18 +360,19 @@ jobs:
     - name: Compare the other runners against this run's Linux x86 reference
       shell: bash
       env:
-        MACOS: ${{ needs.scope.outputs.macos }}
+        FULL: ${{ needs.scope.outputs.full }}
       run: |
-        platforms=(ubuntu-latest ubuntu-24.04-arm windows-latest)
-        flags=(--without-macos)
-        if [ "$MACOS" = true ]; then platforms+=(macos-latest); flags=(); fi
+        platforms=(ubuntu-latest ubuntu-24.04-arm)
+        flags=(--linux-only)
+        if [ "$FULL" = true ]; then platforms+=(windows-latest macos-latest); flags=(); fi
         files=()
         for platform in "${platforms[@]}"; do files+=("snapshots/rust-bits-$platform.json"); done
         python3 scripts/check_arch_bits.py compare "${flags[@]}" "${files[@]}"
-    # every wheel this run built, Intel macOS among them on main and release,
-    # from the release profile, against the test build's Linux x86 snapshot:
-    # by name, each wheel scope chose on both Pythons, so a missing one fails
+    # every wheel this run built, Intel macOS among them, from the release
+    # profile, against the test build's Linux x86 snapshot: by name, every
+    # wheel on both Pythons, so a missing one fails
     - name: Compare the published wheels against the same reference
+      if: needs.scope.outputs.full == 'true'
       shell: bash
       env:
         WHEELS: ${{ needs.scope.outputs.wheels }}
@@ -343,6 +387,8 @@ jobs:
 
   latest-deps:
     name: Newest dependencies (ignoring uv.lock)
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     env:
       UV_LOCKED: false
@@ -359,6 +405,8 @@ jobs:
 
   minimum-deps:
     name: Minimum dependency versions
+    needs: scope
+    if: needs.scope.outputs.tier != 'docs'
     runs-on: ubuntu-latest
     env:
       UV_LOCKED: false
@@ -375,6 +423,8 @@ jobs:
 
   recipes:
     name: Data recipes (docs/data.md), PostgreSQL included
+    needs: scope
+    if: needs.scope.outputs.recipes == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -400,6 +450,8 @@ jobs:
 
   sdist:
     name: Build the sdist and a wheel from it; fit from that wheel with no extras
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     # the wheel built here only checks that the sdist builds and fits; the
     # test build (see the top) leaves the sdist, which is what ships, as it is
@@ -427,6 +479,7 @@ jobs:
   wheels:
     name: Wheel (${{ matrix.platform }})
     needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
@@ -479,23 +532,34 @@ jobs:
         path: dist/*.whl
         retention-days: 7
 
-  # The one check required before merging: it fails unless every job above
-  # succeeded, so a failed, cancelled or skipped job blocks the merge. The
-  # only exception: macOS may be skipped where scope chose to skip it.
+  # The one check required before merging. Every job scope's tier enables
+  # must succeed, and every job it disables must be skipped, so a failed,
+  # cancelled or wrongly skipped job blocks the merge, and so does a job
+  # that ran where scope said it shouldn't.
   ci-passed:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual full CI passed' || 'CI passed' }}
     if: always()
     needs: [scope, hooks, rust-kernels, test, macos, rust-cross-architecture, latest-deps, minimum-deps, recipes, sdist, wheels]
     runs-on: ubuntu-latest
     steps:
-    - name: Every job succeeded
+    - name: Every enabled job succeeded, and every other was skipped
       env:
         RESULTS: ${{ toJSON(needs) }}
-        FULL: ${{ needs.scope.outputs.full }}
-        MACOS: ${{ needs.scope.outputs.macos }}
+        TIER: ${{ needs.scope.outputs.tier }}
+        RECIPES: ${{ needs.scope.outputs.recipes }}
       run: |
-        echo "full coverage: ${FULL:-unknown}; macOS: ${MACOS:-unknown}"
+        echo "tier: ${TIER:-unknown}; recipes: ${RECIPES:-unknown}"
         jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
-        jq -e --arg macos "$MACOS" 'to_entries | all(.[];
-          .value.result == "success"
-          or (.key == "macos" and $macos == "false" and .value.result == "skipped"))' <<<"$RESULTS" >/dev/null
+        jq -e --arg tier "$TIER" --arg recipes "$RECIPES" '
+          ($tier == "full") as $full
+          | ($tier == "full" or $tier == "code") as $code
+          | {scope: true, hooks: true,
+             "rust-kernels": $code, test: $code, "rust-cross-architecture": $code,
+             "minimum-deps": $code,
+             macos: $full, "latest-deps": $full, sdist: $full, wheels: $full,
+             recipes: ($recipes == "true")} as $enabled
+          | ($tier == "full" or $tier == "code" or $tier == "docs")
+            and (keys == ($enabled | keys))
+            and all(to_entries[];
+              .value.result == (if $enabled[.key] then "success" else "skipped" end))
+        ' <<<"$RESULTS" >/dev/null
