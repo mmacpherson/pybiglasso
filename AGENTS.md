@@ -141,12 +141,13 @@ and a failing configuration is fixed before the tag, not after it.
 3. If a configuration fails, fix it on a branch and check the fix with
    `make release-check REF=<branch>`, then merge it through a pull request
    and repeat step 2.
-4. Tag that commit `v<version>` and push the tag. `release.yml` runs the full
-   matrix on the tag once more and publishes to PyPI only if it passes.
-   Pushing the tag publishes; it is Mike's step.
+4. Tag that commit `v<version>` and push the tag; it is Mike's step.
+   `release.yml` runs the full matrix on the tag once more, then waits for
+   Mike's approval on the `pypi` environment before publishing to PyPI.
 
-If step 4 still fails, nothing has been published: delete the tag, fix
-through steps 2 and 3, and tag again.
+Never move or delete a pushed tag. If the release run fails after tagging,
+fix it through steps 2 and 3 and release the next version; an unpublished
+version number is harmless.
 
 ## Python Style
 
