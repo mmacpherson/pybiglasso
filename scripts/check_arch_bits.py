@@ -6,7 +6,7 @@ there are no solver-generated golden values to bless or regenerate.
 
     uv run python scripts/check_arch_bits.py record x86.json
     python scripts/check_arch_bits.py compare x86.json linux-arm.json mac-arm.json win.json
-    python scripts/check_arch_bits.py compare --linux-only x86.json linux-arm.json
+    python scripts/check_arch_bits.py compare --systems Linux -- x86.json linux-arm.json
 
 `match` holds any snapshots, from any machine, to the reference: CI's
 published wheels, each recorded from the installed wheel, against the test
@@ -298,9 +298,12 @@ def main():
     checker.add_argument("reference", type=Path)
     checker.add_argument("candidates", type=Path, nargs="+")
     checker.add_argument(
-        "--linux-only",
-        action="store_true",
-        help="expect only the Linux ARM snapshot (the code tier skips Windows and macOS)",
+        "--systems",
+        nargs="+",
+        choices=sorted(CANDIDATE_MACHINES),
+        default=sorted(CANDIDATE_MACHINES),
+        help="the platforms to expect, one snapshot each (pull requests skip macOS,"
+        " and the code tier Windows too)",
     )
     args = parser.parse_args()
     if args.command == "record":
@@ -308,8 +311,7 @@ def main():
     elif args.command == "match":
         match(args.reference, args.candidates)
     else:
-        systems = {"Linux"} if args.linux_only else set(CANDIDATE_MACHINES)
-        compare(args.reference, args.candidates, systems)
+        compare(args.reference, args.candidates, set(args.systems))
 
 
 if __name__ == "__main__":

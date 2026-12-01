@@ -100,11 +100,9 @@ What a pull request runs in CI follows from the files it changes, in three
 tiers:
 
 - **Full**: packaging, bindings, toolchain, dependency and CI changes run
-  everything, as main pushes, releases and a weekly scheduled run
-  (`ci-weekly.yml`, which opens an issue if it fails) do: every Python on
-  Linux x86, Linux ARM, Windows and macOS, the newest and minimum
-  dependencies, the sdist, every wheel, and the bit check across all four
-  platforms and the wheels.
+  every Python on Linux x86, Linux ARM and Windows, the newest and minimum
+  dependencies, the sdist, the Linux and Windows wheels, and the bit check
+  across those three platforms and the wheels.
 - **Code**: other changes under `rust/`, `src/`, `tests/` or `docs/` (the
   tests run its snippets), `scripts/test_rust.py` or the benchmark scripts
   run the native kernels and the Python tests on Linux x86 (Python 3.15,
@@ -113,6 +111,12 @@ tiers:
   the wheels run on main.
 - **Docs**: anything else (the README, the playground, benchmark records)
   runs the hooks only.
+
+No pull request runs macOS, whose runners can queue for an hour. Pushes to
+main, a weekly scheduled run (`ci-weekly.yml`) and releases run everything,
+macOS included, and `release.yml` publishes only after that run passes. A
+failed or cancelled run on main or weekly opens an issue (`ci-main-alert.yml`,
+`ci-weekly.yml`).
 
 Every tier runs the hooks. The data recipes run in the full tier, and in the
 others when `docs/data.md`, `src/pybiglasso/ingest.py` or the recipe tests

@@ -1,0 +1,38 @@
+name: CI alert for main
+
+# A push to main runs the platforms pull requests skip, macOS among them, so a
+# failure there is the first sign of a platform problem: report it in an
+# issue, one open issue at a time, commenting on it for each later failure.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  notify:
+    name: Report a failure on main
+    if: >-
+      github.event.workflow_run.event == 'push'
+      && contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+    - env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ github.event.workflow_run.html_url }}
+        SHA: ${{ github.event.workflow_run.head_sha }}
+        CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      run: |
+        title="CI failed on main"
+        body="CI on main, commit $SHA, ended $CONCLUSION: $RUN"
+        open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" \
+          --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+        if [ -n "$open" ]; then
+          gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+        else
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+        fi

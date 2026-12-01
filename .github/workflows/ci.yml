@@ -40,18 +40,20 @@ jobs:
   # What runs follows from the event and, on a pull request, the files it
   # changes, in three tiers:
   # - full: main, release.yml, ci-weekly.yml's weekly run, a manual run, or a
-  #   pull request changing
-  #   packaging, bindings, the toolchain, dependencies, CI or the wheel
-  #   checks. Every job: every Python on Linux x86, Linux ARM, Windows and
-  #   macOS, the dependency bounds, the sdist, every wheel, and the bit check
-  #   across all four platforms and the wheels.
+  #   pull request changing packaging, bindings, the toolchain, dependencies,
+  #   CI or the wheel checks. Every job: every Python on Linux x86, Linux ARM,
+  #   Windows and macOS, the dependency bounds, the sdist, every wheel, and
+  #   the bit check across all four platforms and the wheels.
+  # No pull request runs macOS, whose runners can queue for an hour: a full
+  # pull request skips the macOS job and the macOS wheels. main, the weekly
+  # run, manual runs and release.yml, which gates publishing on it, keep it.
   # - code: a pull request changing the rest of rust/, src/ or tests/, docs/
   #   (whose snippets and text the tests read), the native test launcher, or
   #   the benchmark scripts the tests import. The
   #   hooks, the native kernels and Python tests on Linux x86 (Python 3.15,
   #   with the speed check) and Linux ARM (3.14), the minimum dependencies
-  #   (3.11), and the bit check between the two Linux builds. Windows, macOS,
-  #   whose runners can queue for an hour, and the wheels wait for main.
+  #   (3.11), and the bit check between the two Linux builds. Windows, macOS
+  #   and the wheels wait for main.
   # - docs: anything else (the README, the playground, benchmark records).
   #   The hooks only.
   # The data recipes run in the full tier, and in the others when docs/data.md,
@@ -64,6 +66,7 @@ jobs:
     outputs:
       tier: ${{ steps.choose.outputs.tier }}
       full: ${{ steps.choose.outputs.full }}
+      macos: ${{ steps.choose.outputs.macos }}
       recipes: ${{ steps.choose.outputs.recipes }}
       kernels: ${{ steps.choose.outputs.kernels }}
       tests: ${{ steps.choose.outputs.tests }}
@@ -139,9 +142,15 @@ jobs:
         ]'
         full=false
         if [ "$tier" = full ]; then full=true; fi
+        macos=$full
+        if [ "$EVENT" = pull_request ]; then
+          macos=false
+          wheels=$(jq '[.[] | select(.os | startswith("macos") | not)]' <<<"$wheels")
+        fi
         {
           echo "tier=$tier"
           echo "full=$full"
+          echo "macos=$macos"
           echo "recipes=$recipes"
           echo "kernels=$(jq -c . <<<"$kernels")"
           echo "tests=$(jq -c . <<<"$tests")"
@@ -280,7 +289,7 @@ jobs:
   macos:
     name: macOS (Rust kernels, Python 3.14, bit snapshot)
     needs: scope
-    if: needs.scope.outputs.full == 'true'
+    if: needs.scope.outputs.macos == 'true'
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
@@ -339,8 +348,9 @@ jobs:
     # which builds neither macOS nor wheels, the two Linux builds
     if: >-
       always() && needs.scope.result == 'success' && needs.test.result == 'success'
-      && ((needs.scope.outputs.full == 'true'
-           && needs.macos.result == 'success' && needs.wheels.result == 'success')
+      && ((needs.scope.outputs.full == 'true' && needs.wheels.result == 'success'
+           && (needs.macos.result == 'success'
+               || (needs.scope.outputs.macos == 'false' && needs.macos.result == 'skipped')))
           || (needs.scope.outputs.tier == 'code'
               && needs.macos.result == 'skipped' && needs.wheels.result == 'skipped'))
     runs-on: ubuntu-latest
@@ -363,10 +373,13 @@ jobs:
       shell: bash
       env:
         FULL: ${{ needs.scope.outputs.full }}
+        MACOS: ${{ needs.scope.outputs.macos }}
       run: |
         platforms=(ubuntu-latest ubuntu-24.04-arm)
-        flags=(--linux-only)
-        if [ "$FULL" = true ]; then platforms+=(windows-latest macos-latest); flags=(); fi
+        systems=(Linux)
+        if [ "$FULL" = true ]; then platforms+=(windows-latest); systems+=(Windows); fi
+        if [ "$MACOS" = true ]; then platforms+=(macos-latest); systems+=(Darwin); fi
+        flags=(--systems "${systems[@]}" --)
         files=()
         for platform in "${platforms[@]}"; do files+=("snapshots/rust-bits-$platform.json"); done
         python3 scripts/check_arch_bits.py compare "${flags[@]}" "${files[@]}"
@@ -548,19 +561,21 @@ jobs:
       env:
         RESULTS: ${{ toJSON(needs) }}
         TIER: ${{ needs.scope.outputs.tier }}
+        MACOS: ${{ needs.scope.outputs.macos }}
         RECIPES: ${{ needs.scope.outputs.recipes }}
       run: |
-        echo "tier: ${TIER:-unknown}; recipes: ${RECIPES:-unknown}"
+        echo "tier: ${TIER:-unknown}; macOS: ${MACOS:-unknown}; recipes: ${RECIPES:-unknown}"
         jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
-        jq -e --arg tier "$TIER" --arg recipes "$RECIPES" '
+        jq -e --arg tier "$TIER" --arg macos "$MACOS" --arg recipes "$RECIPES" '
           ($tier == "full") as $full
           | ($tier == "full" or $tier == "code") as $code
           | {scope: true, hooks: true,
              "rust-kernels": $code, test: $code, "rust-cross-architecture": $code,
              "minimum-deps": $code,
-             macos: $full, "latest-deps": $full, sdist: $full, wheels: $full,
+             macos: ($macos == "true"), "latest-deps": $full, sdist: $full, wheels: $full,
              recipes: ($recipes == "true")} as $enabled
           | ($tier == "full" or $tier == "code" or $tier == "docs")
+            and ($macos == "false" or ($macos == "true" and $full))
             and (keys == ($enabled | keys))
             and all(to_entries[];
               .value.result == (if $enabled[.key] then "success" else "skipped" end))
