@@ -16,11 +16,14 @@ on:
 permissions:
   contents: read
 
-# a new push to a pull request cancels its earlier run; main and tags run
-# every commit, so each of their runs gets a group of its own (a shared group
-# would still drop a pending run when a third arrived)
+# A new push to a pull request cancels its earlier run. Pushes to main share
+# one group that never cancels a running run: GitHub keeps at most one
+# running and one pending, replacing the pending one, so a burst of merges
+# costs about two full runs and checks the newest commit. Everything else
+# (release.yml's call on a tag, the weekly run, manual runs) gets a group of
+# its own, so no run of them is ever dropped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Every uv command uses uv.lock as committed, and fails if it is stale
@@ -46,7 +49,8 @@ jobs:
   #   the bit check across all four platforms and the wheels.
   # No pull request runs macOS, whose runners can queue for an hour: a full
   # pull request skips the macOS job and the macOS wheels. main, the weekly
-  # run, manual runs and release.yml, which gates publishing on it, keep it.
+  # run, manual runs and release.yml, which gates publishing on it, keep it;
+  # the Intel macOS wheel, on the scarcest runner, skips pushes to main.
   # - code: a pull request changing the rest of rust/, src/ or tests/, docs/
   #   (whose snippets and text the tests read), the native test launcher, or
   #   the benchmark scripts the tests import. The
@@ -80,6 +84,7 @@ jobs:
       shell: bash
       env:
         EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
         BASE: ${{ github.event.pull_request.base.sha }}
         HEAD: ${{ github.event.pull_request.head.sha }}
       run: |
@@ -146,6 +151,8 @@ jobs:
         if [ "$EVENT" = pull_request ]; then
           macos=false
           wheels=$(jq '[.[] | select(.os | startswith("macos") | not)]' <<<"$wheels")
+        elif [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
+          wheels=$(jq '[.[] | select(.platform != "macos-x86_64")]' <<<"$wheels")
         fi
         {
           echo "tier=$tier"
