@@ -89,6 +89,8 @@ to observed output.
 - `make fixtures` — regenerate the stored R output (see above)
 - `make run-hooks-all-files` — every pre-commit hook on every file
 - `benchmarks/run-path.sh` — the README's in-memory path benchmarks
+- `make release-check` — the full CI matrix, macOS included, run by hand on
+  main (or `REF=<branch>`) and waited for: the check before tagging a release
 
 ## Quality Gates
 
@@ -107,18 +109,18 @@ tiers:
   tests run its snippets), `scripts/test_rust.py` or the benchmark scripts
   run the native kernels and the Python tests on Linux x86 (Python 3.15,
   with `make test-speed`) and Linux ARM (3.14), the minimum dependencies
-  (3.11), and the bit check between the two Linux builds. Windows, macOS and
-  the wheels run on main.
+  (3.11), and the bit check between the two Linux builds. Windows and the
+  wheels run on main.
 - **Docs**: anything else (the README, the playground, benchmark records)
   runs the hooks only.
 
-No pull request runs macOS, whose runners can queue for an hour. Pushes to
-main, a weekly scheduled run (`ci-weekly.yml`) and releases run everything,
-macOS included, and `release.yml` publishes only after that run passes; the
-Intel macOS wheel, on the scarcest runner, skips pushes to main. Pushes to
-main share one concurrency group, so a burst of merges costs about two runs
-and the newest commit is always checked. A failed run on main or weekly
-opens an issue (`ci-main-alert.yml`, `ci-weekly.yml`).
+Pushes to main run the full tier without macOS. They share one concurrency
+group, so a burst of merges costs about two runs and the newest commit is
+always checked. A failed run on main opens an issue (`ci-main-alert.yml`).
+
+macOS, whose runners can queue for an hour, runs only in the full matrix: by
+hand (`make release-check`, or the Actions tab), in `release.yml` and in the
+weekly scheduled run (`ci-weekly.yml`, which opens an issue if it fails).
 
 Every tier runs the hooks. The data recipes run in the full tier, and in the
 others when `docs/data.md`, `src/pybiglasso/ingest.py` or the recipe tests
@@ -126,6 +128,26 @@ change. To run everything on a branch by hand, macOS included, start the CI
 workflow from the Actions tab (or `gh workflow run ci.yml --ref <branch>`);
 that run is extra evidence and does not replace the pull request's own
 required check.
+
+## Releasing
+
+Every Python on every platform, macOS included, is checked at release time,
+and a failing configuration is fixed before the tag, not after it.
+
+1. Merge a pull request with the release notes and the version bump
+   (`pyproject.toml` and `uv.lock` together).
+2. `make release-check`: the full matrix on main. It prints the commit it
+   covered.
+3. If a configuration fails, fix it on a branch and check the fix with
+   `make release-check REF=<branch>`, then merge it through a pull request
+   and repeat step 2.
+4. Tag that commit `v<version>` and push the tag; it is Mike's step.
+   `release.yml` runs the full matrix on the tag once more, then waits for
+   Mike's approval on the `pypi` environment before publishing to PyPI.
+
+Never move or delete a pushed tag. If the release run fails after tagging,
+fix it through steps 2 and 3 and release the next version; an unpublished
+version number is harmless.
 
 ## Python Style
 
