@@ -178,13 +178,10 @@ fn centering_adds_only_one_streaming_read_to_eligible_columns() {
             p.r_compatible = compatible;
             let fit = Fit { x: &x, y: &y, params: &p, mask: None, rows: None, n_fit: 4096 };
             fit.center_scale().unwrap();
-            // Default mode at 2^50: the prefix sums drop each +2, so the
-            // first center is 2^50 and #111 corrects it to 2^50 + 1 (main's
-            // third pass). P111 bypasses the cheap Ordinary test, so a
-            // fourth pass gathers the compensated sums about the first
-            // center. Their sum is exact, so the anchor is 2^50 + 1 too,
-            // and its pass, the fifth, certifies.
-            let passes = if !compatible && base != 0.0 { 5 } else { 2 };
+            // Equal counts of 2^50 and 2^50 + 2 have representable mean
+            // 2^50 + 1 and variance 1. The baseline correction reaches
+            // that midpoint, and its third pass also certifies it.
+            let passes = if !compatible && base != 0.0 { 3 } else { 2 };
             assert_eq!(x.reads.load(Ordering::Relaxed), passes * 4096);
         }
     }

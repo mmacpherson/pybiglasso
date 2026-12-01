@@ -153,12 +153,22 @@ fn a_cheap_miss_retries_the_audited_ordinary_test_and_keeps_mains_scale() {
 }
 
 #[test]
-fn a_cheap_miss_after_p111_bypasses_both_ordinary_tests() {
-    // 2^50 and 2^50 + 2: the prefix sums drop each +2, so the first
-    // center is 2^50 and P111 holds; the compensated sum is exact, so the
-    // anchor is 2^50 + 1, offset 0, scale 1.
+fn corrected_ordinary_keeps_baseline_bits_without_a_reread() {
+    // 2^50 and 2^50 + 2: prefix-sum rounding leaves the first center at
+    // 2^50 + 0.25 and P111 holds. The correction is exactly 2^50 + 1;
+    // its fresh differences are alternating -1 and +1, with scale 1.
     let values: Vec<f64> = (0..64).map(|i| 2f64.powi(50) + 2.0 * (i % 2) as f64).collect();
     let (route, k, by_cheap, stages) = standardize(&values, &Controls { cheap: true, ..Controls::default() });
+    assert_eq!((route, by_cheap, stages.reread()), (Route::Ordinary, true, false));
+    assert!(stages.sections.contains(&"main correction pass"));
+    assert!(stages.sections.contains(&"corrected ordinary"));
+    assert!(!k.anchored);
+    assert_eq!((k.center, k.offset, k.scale), (2f64.powi(50) + 1.0, 0.0, 1.0));
+
+    // A declined cheap certificate falls through to the first-point ladder.
+    // The independently known anchor, offset and scale must be unchanged.
+    let controls = Controls { fail: Fail { cheap: true, ..Fail::default() }, ..Controls::default() };
+    let (route, k, by_cheap, stages) = standardize(&values, &controls);
     assert_eq!((route, by_cheap, stages.reread()), (Route::Anchored, false, true));
     assert_eq!(stages.note("cheap miss, audited Ordinary"), None);
     assert!(!stages.sections.contains(&"ordinary") && !stages.sections.contains(&"rescaled"));

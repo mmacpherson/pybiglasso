@@ -353,18 +353,18 @@ fn compare_traces(a: &Cell, b: &Cell, metadata: bool) {
     }
 }
 
-fn recentered_column_skips(c: &Cell, same_epoch: bool) -> usize {
+fn anchored_column_skips(c: &Cell, same_epoch: bool) -> usize {
     let word = |a: &[u8], i: usize| u64::from_ne_bytes(a[8 * i..8 * (i + 1)].try_into().unwrap());
     frames(&fs::read(c.dir.join("trace")).unwrap())
         .iter()
         .filter(|f| {
-            // Only post-scan frames of the repaired 4096x7 fixture, and
+            // Only post-scan frames of the anchored 4096x7 fixture, and
             // specifically original column 0: older cases cannot satisfy this.
             if ![3, 5].contains(&word(&f[0], 0)) || word(&f[0], 2) != 4096 || word(&f[0], 3) != 7 {
                 return false;
             }
-            if word(&f[6], 0) != (2f64.powi(50) + 1.).to_bits()
-                || word(&f[7], 0) != 1f64.to_bits()
+            if word(&f[6], 0) != (2f64.powi(54) + 8.).to_bits()
+                || word(&f[7], 0) != 20f64.sqrt().to_bits()
                 || word(&f[8], 0) != 0
             {
                 return false;
@@ -406,13 +406,12 @@ fn all_widths_threads_shadow_and_enabled_match_exact() {
         compare_traces(&shadow, &enabled, true);
         let all = stats(&enabled);
         assert!(all.iter().any(|s| s[0] > s[1] && s[3] > 0 && s[4] > 0), "no positive-radius/next-threshold skips");
-        // Column 0, which main repairs under #111, is anchored in default
-        // mode: it takes no cross-epoch certificate.
-        assert_eq!(recentered_column_skips(&enabled, false), 0, "positive-radius skip on anchored column 0");
+        // Column 0 of the unrepresentable fixture takes no cross-epoch certificate.
+        assert_eq!(anchored_column_skips(&enabled, false), 0, "positive-radius skip on anchored column 0");
         // exact same-epoch reuse stays on, and shadow mode checked each
         // reuse against a fresh exact read
-        assert!(recentered_column_skips(&enabled, true) > 0, "no same-epoch reuse on anchored column 0");
-        assert!(recentered_column_skips(&shadow, true) > 0);
+        assert!(anchored_column_skips(&enabled, true) > 0, "no same-epoch reuse on anchored column 0");
+        assert!(anchored_column_skips(&shadow, true) > 0);
         for s in all {
             assert!(s[0] >= s[1]);
         }
@@ -737,7 +736,13 @@ fn recentered_cases(out: &mut Vec<u8>, alpha: f64) {
     for unrepresentable in [false, true] {
         let a = Array2::from_shape_fn((n, 7).f(), |(i, j)| {
             if j == 0 {
-                if unrepresentable { 2f64.powi(54) + 4. * (i % 4) as f64 } else { 2f64.powi(50) + 2. * (i % 2) as f64 }
+                if unrepresentable {
+                    // Bits 0 and 2 are balanced independently of y's bit 1.
+                    let k = (i & 1) + 2 * ((i >> 2) & 1);
+                    2f64.powi(54) + 4. * k as f64
+                } else {
+                    2f64.powi(50) + 2. * (i % 2) as f64
+                }
             } else if (i >> j) & 1 == 0 {
                 -1.
             } else {
@@ -747,19 +752,23 @@ fn recentered_cases(out: &mut Vec<u8>, alpha: f64) {
         let design = ContigX::<_, true> { x: a.view() };
         let fit = Fit { x: &design, y: &y, params: &params, mask: None, rows: None, n_fit: n };
         let standardization = fit.center_scale().unwrap();
-        // Both far columns are anchored and certified, so neither warns;
-        // compatibility mode, or main's path, would warn about the
-        // unrepresentable one.
+        // The balanced two-value column has representable mean 2^50 + 1;
+        // the four-value column has unrepresentable mean 2^54 + 6.
+        // Both are certified, with only the latter requiring an anchor.
         let s = &standardization;
         if s.supported {
             assert!(s.imprecise.is_empty());
-            assert_eq!(s.route[0], Route::Anchored);
+            assert_eq!(s.route[0], if unrepresentable { Route::Anchored } else { Route::Ordinary });
+            if unrepresentable {
+                // Ties-to-even rounds the exact mean up to the anchor.
+                // Deviations from the mean are -6, -2, 2 and 6.
+                assert_eq!((s.center[0], s.offset[0], s.scale[0]), (2f64.powi(54) + 8., -2., 20f64.sqrt()));
+            }
         } else {
             assert_eq!(!s.imprecise.is_empty(), unrepresentable);
         }
         if !unrepresentable {
-            // the compensated sum is exact: the anchor is the mean, offset 0;
-            // main's #111 correction reaches the same center
+            // The baseline correction reaches the exact midpoint.
             assert_eq!((s.center[0], s.offset[0], s.scale[0]), (2f64.powi(50) + 1.0, 0.0, 1.0));
         }
         out.extend(path_bytes(&fit.run(standardization).unwrap()));

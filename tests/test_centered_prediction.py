@@ -114,10 +114,13 @@ def far_columns():
 def test_far_columns_predict_within_the_forward_bound(name):
     X, y = far_columns()[name]
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # an ordinary fit: no imprecise-center warning
+        warnings.simplefilter("error")
         path = bl.biglasso(X, y, family="gaussian", nlambda=6)
     assert path.n_nonzero[-1] > 0
-    # the bound covers anchored and unanchored columns alike
+    if name == "2^50 and 2^50 + 2":
+        # The two values occur equally often and their midpoint fits in binary64.
+        assert path.center[0] == 2**50 + 1
+        assert path.scale[0] == 1 and not path.anchored[0]
     assert_within_bound(path, X, path.decision_function(X))
     # the raw pair, for the same model, does not meet that bound
     raw = path_module.linear_predictor(X, path.coef, path.intercept)
