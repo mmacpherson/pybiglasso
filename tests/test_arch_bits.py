@@ -90,7 +90,7 @@ def snapshots(tmp_path):
 
 
 ALL = {"Linux", "Darwin", "Windows"}
-WITHOUT_MACOS = {"Linux", "Windows"}
+LINUX_ONLY = {"Linux"}
 
 
 def test_compare_accepts_complete_equal_snapshots(arch_bits, snapshots):
@@ -121,29 +121,50 @@ def test_compare_rejects_changed_int8_bits(arch_bits, snapshots, part):
         arch_bits.compare(snapshots[0], snapshots[1:], ALL)
 
 
-def test_compare_without_macos_accepts_the_other_platforms(arch_bits, snapshots):
-    linux_arm, _darwin, windows = snapshots[1:]
-    arch_bits.compare(snapshots[0], [linux_arm, windows], WITHOUT_MACOS)
+def test_compare_linux_only_accepts_linux_arm(arch_bits, snapshots):
+    arch_bits.compare(snapshots[0], [snapshots[1]], LINUX_ONLY)
 
 
-@pytest.mark.parametrize("drop", [1, 3], ids=["missing-linux-arm", "missing-windows"])
-def test_compare_without_macos_still_requires_every_other_platform(
-    arch_bits, snapshots, drop
-):
-    candidates = [snapshots[i] for i in (1, 3) if i != drop]
+def test_compare_linux_only_still_requires_linux_arm(arch_bits, snapshots):
     with pytest.raises(AssertionError):
-        arch_bits.compare(snapshots[0], candidates, WITHOUT_MACOS)
+        arch_bits.compare(snapshots[0], [], LINUX_ONLY)
 
 
-def test_compare_without_macos_rejects_a_macos_snapshot(arch_bits, snapshots):
+@pytest.mark.parametrize("extra", [2, 3], ids=["macos", "windows"])
+def test_compare_linux_only_rejects_another_platform(arch_bits, snapshots, extra):
     with pytest.raises(AssertionError):
-        arch_bits.compare(snapshots[0], snapshots[1:], WITHOUT_MACOS)
-
-
-def test_compare_with_macos_requires_it(arch_bits, snapshots):
-    linux_arm, _darwin, windows = snapshots[1:]
+        arch_bits.compare(snapshots[0], [snapshots[1], snapshots[extra]], LINUX_ONLY)
     with pytest.raises(AssertionError):
-        arch_bits.compare(snapshots[0], [linux_arm, windows], ALL)
+        arch_bits.compare(snapshots[0], [snapshots[extra]], LINUX_ONLY)
+
+
+def test_compare_linux_only_rejects_changed_bits(arch_bits, snapshots):
+    snapshot = json.loads(snapshots[1].read_text())
+    snapshot["cases"]["tall/dtype=int8/family=binomial/alpha=1.0"]["fit"]["coef"] = "x"
+    snapshots[1].write_text(json.dumps(snapshot))
+    with pytest.raises(AssertionError, match="bits differ"):
+        arch_bits.compare(snapshots[0], [snapshots[1]], LINUX_ONLY)
+
+
+@pytest.mark.parametrize("drop", [1, 2, 3], ids=["linux-arm", "macos", "windows"])
+def test_compare_full_requires_every_platform(arch_bits, snapshots, drop):
+    candidates = [snapshots[i] for i in (1, 2, 3) if i != drop]
+    with pytest.raises(AssertionError):
+        arch_bits.compare(snapshots[0], candidates, ALL)
+
+
+def test_linux_only_flag_selects_linux(arch_bits, snapshots, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        arch_bits, "compare", lambda ref, cands, systems: seen.append(systems)
+    )
+    for argv, expected in (
+        (["compare", "--linux-only", str(snapshots[0]), str(snapshots[1])], LINUX_ONLY),
+        (["compare", *map(str, snapshots)], ALL),
+    ):
+        monkeypatch.setattr("sys.argv", ["check_arch_bits.py", *argv])
+        arch_bits.main()
+        assert seen[-1] == expected
 
 
 def test_match_accepts_any_machine_with_equal_bits(arch_bits, snapshots, tmp_path):

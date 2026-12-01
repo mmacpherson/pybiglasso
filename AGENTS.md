@@ -96,14 +96,30 @@ to observed output.
 2. `make test`
 3. `make test-r`, for any change to the solver or the R comparison
 
-What a pull request runs in CI follows from the files it changes. Packaging,
-bindings, toolchain, dependency and CI changes run everything, with every
-wheel, as main and releases do. Other changes under `rust/`, `src/` or `tests/`,
-`scripts/test_rust.py` or the benchmark scripts add the macOS job, whose runners can queue for an hour, and build the Linux
-x86 wheel only. Anything else skips macOS. The Ubuntu x86-64 / Python 3.14
-job runs `make test-speed` in every tier. To run everything on a branch by
-hand, start the CI workflow from the Actions tab; that run is extra evidence
-and does not replace the pull request's own required check.
+What a pull request runs in CI follows from the files it changes, in three
+tiers:
+
+- **Full**: packaging, bindings, toolchain, dependency and CI changes run
+  everything, as main pushes, releases and a weekly scheduled run
+  (`ci-weekly.yml`, which opens an issue if it fails) do: every Python on
+  Linux x86, Linux ARM, Windows and macOS, the newest and minimum
+  dependencies, the sdist, every wheel, and the bit check across all four
+  platforms and the wheels.
+- **Code**: other changes under `rust/`, `src/`, `tests/` or `docs/` (the
+  tests run its snippets), `scripts/test_rust.py` or the benchmark scripts
+  run the native kernels and the Python tests on Linux x86 (Python 3.15,
+  with `make test-speed`) and Linux ARM (3.14), the minimum dependencies
+  (3.11), and the bit check between the two Linux builds. Windows, macOS and
+  the wheels run on main.
+- **Docs**: anything else (the README, the playground, benchmark records)
+  runs the hooks only.
+
+Every tier runs the hooks. The data recipes run in the full tier, and in the
+others when `docs/data.md`, `src/pybiglasso/ingest.py` or the recipe tests
+change. To run everything on a branch by hand, macOS included, start the CI
+workflow from the Actions tab (or `gh workflow run ci.yml --ref <branch>`);
+that run is extra evidence and does not replace the pull request's own
+required check.
 
 ## Python Style
 
