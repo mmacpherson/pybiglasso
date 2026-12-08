@@ -95,13 +95,14 @@ fn assert_creator_thread_policy(mode: &str) {
     if cfg!(target_os = "linux") {
         assert!(fp::flush_mode_active(mode), "Linux worker must inherit creator flags: {word:#x}");
         assert!(!bound::arithmetic_ok());
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // XNU machine_thread_state_initialize sets FPCR_DEFAULT = 0.
+        // Read the state before any worker-side control-register write.
+        assert_eq!(word, 0, "new macOS ARM64 worker must start with default FPCR");
+        assert!(bound::arithmetic_ok());
     } else {
         // Do not assume another platform's inheritance policy. Its observed
-        // uniform state must be either the requested mode or supported
-        // arithmetic. macOS ARM64 workers normally start with FPCR=0
-        // (XNU machine_thread_state_initialize) and supported arithmetic,
-        // but some runners may not reset the register; accept the observed
-        // uniform state instead of asserting the exact bits.
+        // uniform state must be either the requested mode or supported arithmetic.
         assert!(fp::flush_mode_active(mode) || bound::arithmetic_ok(), "unexpected worker FP state: {word:#x}");
     }
 }
