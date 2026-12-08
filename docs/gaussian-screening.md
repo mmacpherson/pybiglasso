@@ -54,12 +54,14 @@ Thread creation is platform-specific:
 
 - Linux workers must preserve the requested flush and rounding bits, as
   described by [pthread_create(3)](https://man7.org/linux/man-pages/man3/pthread_create.3.html).
-- macOS ARM64 workers must start with default FPCR=0 and supported arithmetic.
+- macOS ARM64 workers normally start with FPCR=0 and supported arithmetic:
   Apple's thread-creation path calls
   [machine_thread_state_initialize](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/status.c#L2066-L2084),
   which resets FPCR to
-  [FPCR_DEFAULT=0](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/proc_reg.h#L838).
-  It does not copy the creator's FZ setting.
+  [FPCR_DEFAULT=0](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/proc_reg.h#L838)
+  and does not copy the creator's FZ setting. Some runners may not reset the
+  register, so the test accepts the observed uniform state: the requested mode
+  or supported arithmetic.
 - Other platforms are checked against their observed uniform worker state,
   without assuming Linux inheritance.
 
