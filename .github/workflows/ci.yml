@@ -288,6 +288,14 @@ jobs:
         path: rust-bits-${{ matrix.os }}.json
         if-no-files-found: error
         retention-days: 7
+    - name: Retry artifact upload (transient GitHub errors)
+      if: matrix.snapshot && failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
+      with:
+        name: rust-bits-${{ matrix.os }}
+        path: rust-bits-${{ matrix.os }}.json
+        if-no-files-found: error
+        retention-days: 7
 
   # macOS runners queue longest, so its native kernels, Python tests and
   # bit snapshot share one runner, in the full tier only.
@@ -340,6 +348,14 @@ jobs:
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       run: uv run python scripts/check_arch_bits.py record rust-bits-macos-latest.json
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
+      with:
+        name: rust-bits-macos-latest
+        path: rust-bits-macos-latest.json
+        if-no-files-found: error
+        retention-days: 7
+    - name: Retry artifact upload (transient GitHub errors)
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
       with:
         name: rust-bits-macos-latest
         path: rust-bits-macos-latest.json
@@ -493,6 +509,13 @@ jobs:
         name: dist-sdist
         path: dist/*.tar.gz
         retention-days: 7
+    - name: Retry artifact upload (transient GitHub errors)
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
+      with:
+        name: dist-sdist
+        path: dist/*.tar.gz
+        retention-days: 7
 
   # one abi3 wheel per platform, for every supported Python; release.yml
   # publishes these with the sdist
@@ -546,7 +569,22 @@ jobs:
         path: wheel-bits-*.json
         if-no-files-found: error
         retention-days: 7
+    - name: Retry artifact upload (transient GitHub errors)
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
+      with:
+        name: wheel-bits-${{ matrix.platform }}
+        path: wheel-bits-*.json
+        if-no-files-found: error
+        retention-days: 7
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
+      with:
+        name: dist-wheel-${{ matrix.platform }}
+        path: dist/*.whl
+        retention-days: 7
+    - name: Retry artifact upload (transient GitHub errors)
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9    # v7.0.2
       with:
         name: dist-wheel-${{ matrix.platform }}
         path: dist/*.whl
