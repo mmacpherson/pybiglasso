@@ -281,13 +281,9 @@ test("an uncertified anchor warns for itself, not as an imprecise center", () =>
       d.write_response(0, Float64Array.from([0, 1]));
       const fit = d.fit({ family, alpha: 1, lambdas: [2] });
       assert.deepEqual([fit.center[0], fit.center_offset[0], fit.anchored[0]], [0, 0, true]);
-      const anchorWarnings = fit.warnings.filter((w) =>
-        w.includes("centered about an anchor without a certificate")
-      );
-      assert.equal(anchorWarnings.length, 1);
-      assert.equal(anchorWarnings[0],
-        "Feature 1 is centered about an anchor without a certificate: its variance couldn't be enclosed. The fit uses that centering, which may not meet the 1e-8 accuracy targets."
-      );
+      assert.deepEqual(fit.warnings.filter((w) => w.startsWith("Feature 1")), [
+        "Feature 1 is centered about an anchor without a certificate: its variance couldn't be enclosed. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+      ]);
     } finally { d.free(); }
   }
 });
@@ -301,42 +297,39 @@ test("uncertified anchor warnings group across multiple columns", () => {
     {
       const d = new Dataset(2, 7);
       try {
-        for (let c = 0; c < 7; c++) {
-          d.write_column(c, 0, Float64Array.from([a, -a]));
-        }
+        d.write_column(0, 0, Float64Array.from([a, -a]));
+        d.write_column(1, 0, Float64Array.from([a, -a]));
+        d.write_column(2, 0, Float64Array.from([a, -a]));
+        d.write_column(3, 0, Float64Array.from([a, -a]));
+        d.write_column(4, 0, Float64Array.from([a, -a]));
+        d.write_column(5, 0, Float64Array.from([a, -a]));
+        d.write_column(6, 0, Float64Array.from([a, -a]));
         d.write_response(0, Float64Array.from([0, 1]));
         const fit = d.fit({ family, alpha: 1, lambdas: [2] });
         const anchorWarnings = fit.warnings.filter((w) =>
           w.includes("centered about an anchor without a certificate")
         );
         assert.equal(anchorWarnings.length, 1, `${family}: exactly one grouped warning`);
-        const w = anchorWarnings[0];
-        assert.match(w, /^7 features are centered about an anchor without a certificate:/);
-        assert.match(w, /Feature 1 \([^)]*\)/);
-        assert.match(w, /Feature 5 \([^)]*\)/);
-        assert.match(w, /; and 2 more/);
-        assert.doesNotMatch(w, /Feature 6/);
-        assert.doesNotMatch(w, /Feature 7/);
+        assert.equal(anchorWarnings[0],
+          `7 features are centered about an anchor without a certificate: Feature 1 (${reason}); Feature 2 (${reason}); Feature 3 (${reason}); Feature 4 (${reason}); Feature 5 (${reason}); and 2 more. The fit uses that centering, which may not meet the 1e-8 accuracy targets.`
+        );
       } finally { d.free(); }
     }
     // 2 columns → one grouped warning, no "more" suffix
     {
       const d = new Dataset(2, 2);
       try {
-        for (let c = 0; c < 2; c++) {
-          d.write_column(c, 0, Float64Array.from([a, -a]));
-        }
+        d.write_column(0, 0, Float64Array.from([a, -a]));
+        d.write_column(1, 0, Float64Array.from([a, -a]));
         d.write_response(0, Float64Array.from([0, 1]));
         const fit = d.fit({ family, alpha: 1, lambdas: [2] });
         const anchorWarnings = fit.warnings.filter((w) =>
           w.includes("centered about an anchor without a certificate")
         );
         assert.equal(anchorWarnings.length, 1, `${family}: exactly one grouped warning`);
-        const w = anchorWarnings[0];
-        assert.match(w, /^2 features are centered about an anchor without a certificate:/);
-        assert.match(w, /Feature 1 \([^)]*\)/);
-        assert.match(w, /Feature 2 \([^)]*\)/);
-        assert.doesNotMatch(w, /more/);
+        assert.equal(anchorWarnings[0],
+          `2 features are centered about an anchor without a certificate: Feature 1 (${reason}); Feature 2 (${reason}). The fit uses that centering, which may not meet the 1e-8 accuracy targets.`
+        );
       } finally { d.free(); }
     }
   }

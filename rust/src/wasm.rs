@@ -313,7 +313,7 @@ impl Dataset {
                 let more = if count > 5 { format!("; and {} more", count - 5) } else { String::new() };
                 let details_str = format!("{}{}", details.join("; "), more);
                 warnings.push(format!(
-                    "{} features are centered about an anchor without a certificate: {}; The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+                    "{} features are centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
                     count, details_str
                 ));
             }
