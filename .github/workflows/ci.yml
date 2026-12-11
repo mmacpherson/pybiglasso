@@ -169,7 +169,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.14'
     - run: make run-hooks-all-files
@@ -195,7 +195,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.14'
     # The Rust build, from main's last run, when the Rust sources are
@@ -243,7 +243,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: ${{ matrix.python }}
     # The Rust build, from main's last run, when the Rust sources are
@@ -300,7 +300,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.14'
     # The Rust builds, as in the jobs above: one cache holds both the kernel
@@ -418,7 +418,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.15'
     - run: make test-latest
@@ -436,7 +436,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.11'
     - run: make test-minimum
@@ -462,7 +462,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         python-version: '3.14'
     - run: make test-recipes
@@ -482,7 +482,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
       with:
         persist-credentials: false
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         enable-cache: false    # this build is what release.yml publishes
         version: 0.13.7    # pinned on the release path; bump deliberately
@@ -524,7 +524,7 @@ jobs:
     - name: Record the host wheel build toolchain
       if: runner.os != 'Linux'
       run: make wheel-provenance
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d    # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951    # v10.4.2
       with:
         enable-cache: false
         version: 0.13.7    # pinned on the release path; bump deliberately
