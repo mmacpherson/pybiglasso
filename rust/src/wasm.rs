@@ -262,15 +262,20 @@ impl Dataset {
             coefficients.push(beta);
             standardized_coefficients.push(values.to_vec());
         }
+        // Group UncertifiedAnchor events the same way Python does (fit.py):
+        // 1 column → single warning; >1 columns → one grouped warning listing
+        // the first 5 features with their per-column descriptions separated by
+        // "; ", and appending "; and <N> more" when there are more than 5.
+        let mut anchor_warnings: Vec<(usize, String)> = Vec::new();
         let mut warnings: Vec<String> = path
             .events
             .iter()
-            .map(|e| match e {
-                Event::ImpreciseCenter(j) => format!(
+            .filter_map(|e| match e {
+                Event::ImpreciseCenter(j) => Some(format!(
                     "Feature {} is too far from zero to center precisely, which can make the fit inaccurate; subtract a reference value from it first.",
                     j + 1
-                ),
-                Event::Uncertified(j, why) => format!(
+                )),
+                Event::Uncertified(j, why) => Some(format!(
                     "Feature {} is standardized without the certified centering, because {}.",
                     j + 1,
                     match why {
@@ -278,20 +283,41 @@ impl Dataset {
                         Uncertified::Spread =>
                             "its spread is too close to the minimum usable scale to standardize with certified centering",
                     }
-                ),
-                Event::UncertifiedAnchor(j, w) => format!(
-                    "Feature {} is centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
-                    j + 1,
-                    w.describe()
-                ),
-                Event::PrefitSaturated => "The unpenalized columns saturated the model before the path.".into(),
-                Event::Dfmax(i) => format!("Feature limit reached at lambda {}; the path stopped early.", i + 1),
-                Event::Saturated(i) => format!("Model saturated at lambda {}; the path stopped early.", i + 1),
+                )),
+                Event::UncertifiedAnchor(j, w) => {
+                    anchor_warnings.push((j + 1, w.describe()));
+                    None
+                }
+                Event::PrefitSaturated => Some("The unpenalized columns saturated the model before the path.".into()),
+                Event::Dfmax(i) => Some(format!("Feature limit reached at lambda {}; the path stopped early.", i + 1)),
+                Event::Saturated(i) => Some(format!("Model saturated at lambda {}; the path stopped early.", i + 1)),
                 Event::MaxIter(i) => {
-                    format!("Convergence limit reached at lambda {}; consider a larger max_iter.", i + 1)
+                    Some(format!("Convergence limit reached at lambda {}; consider a larger max_iter.", i + 1))
                 }
             })
             .collect();
+
+        // Emit grouped UncertifiedAnchor warning.
+        if !anchor_warnings.is_empty() {
+            if anchor_warnings.len() == 1 {
+                // Single column: keep the original exact wording.
+                let (j, w) = &anchor_warnings[0];
+                warnings.push(format!(
+                    "Feature {} is centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+                    j, w
+                ));
+            } else {
+                let count = anchor_warnings.len();
+                let details: Vec<String> =
+                    anchor_warnings.iter().take(5).map(|(j, w)| format!("Feature {} ({})", j, w)).collect();
+                let more = if count > 5 { format!("; and {} more", count - 5) } else { String::new() };
+                let details_str = format!("{}{}", details.join("; "), more);
+                warnings.push(format!(
+                    "{} features are centered about an anchor without a certificate: {}. The fit uses that centering, which may not meet the 1e-8 accuracy targets.",
+                    count, details_str
+                ));
+            }
+        }
         if unrepresentable > 0 {
             let scoring = if options.r_compatible {
                 "with r_compatible, which scores held-out rows with the raw intercept, those lambdas can't be scored"

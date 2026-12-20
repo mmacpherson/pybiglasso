@@ -287,3 +287,50 @@ test("an uncertified anchor warns for itself, not as an imprecise center", () =>
     } finally { d.free(); }
   }
 });
+
+test("uncertified anchor warnings group across multiple columns", () => {
+  // [a, -a] repeated across N columns; all are anchored without certificates.
+  const a = 0x16a09e667f3bcc * 2 ** (511 - 52);
+  const reason = "its variance couldn't be enclosed";
+  for (const family of ["gaussian", "binomial"]) {
+    // 7 columns → one grouped warning naming Features 1–5, "; and 2 more"
+    {
+      const d = new Dataset(2, 7);
+      try {
+        d.write_column(0, 0, Float64Array.from([a, -a]));
+        d.write_column(1, 0, Float64Array.from([a, -a]));
+        d.write_column(2, 0, Float64Array.from([a, -a]));
+        d.write_column(3, 0, Float64Array.from([a, -a]));
+        d.write_column(4, 0, Float64Array.from([a, -a]));
+        d.write_column(5, 0, Float64Array.from([a, -a]));
+        d.write_column(6, 0, Float64Array.from([a, -a]));
+        d.write_response(0, Float64Array.from([0, 1]));
+        const fit = d.fit({ family, alpha: 1, lambdas: [2] });
+        const anchorWarnings = fit.warnings.filter((w) =>
+          w.includes("centered about an anchor without a certificate")
+        );
+        assert.equal(anchorWarnings.length, 1, `${family}: exactly one grouped warning`);
+        assert.equal(anchorWarnings[0],
+          `7 features are centered about an anchor without a certificate: Feature 1 (${reason}); Feature 2 (${reason}); Feature 3 (${reason}); Feature 4 (${reason}); Feature 5 (${reason}); and 2 more. The fit uses that centering, which may not meet the 1e-8 accuracy targets.`
+        );
+      } finally { d.free(); }
+    }
+    // 2 columns → one grouped warning, no "more" suffix
+    {
+      const d = new Dataset(2, 2);
+      try {
+        d.write_column(0, 0, Float64Array.from([a, -a]));
+        d.write_column(1, 0, Float64Array.from([a, -a]));
+        d.write_response(0, Float64Array.from([0, 1]));
+        const fit = d.fit({ family, alpha: 1, lambdas: [2] });
+        const anchorWarnings = fit.warnings.filter((w) =>
+          w.includes("centered about an anchor without a certificate")
+        );
+        assert.equal(anchorWarnings.length, 1, `${family}: exactly one grouped warning`);
+        assert.equal(anchorWarnings[0],
+          `2 features are centered about an anchor without a certificate: Feature 1 (${reason}); Feature 2 (${reason}). The fit uses that centering, which may not meet the 1e-8 accuracy targets.`
+        );
+      } finally { d.free(); }
+    }
+  }
+});
